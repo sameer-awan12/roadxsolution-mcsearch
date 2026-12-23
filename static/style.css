@@ -167,6 +167,8 @@ p { color: var(--grey-text); line-height: 1.5; }
 .footer-copy { max-width: 1400px; margin: 18px auto 0; padding-top: 14px;
   border-top: 1px solid rgba(255,255,255,.15); text-align: center;
   color: #8fa0b5; font-size: 13px; }
+.footer-want-website { max-width: 1400px; margin: 18px auto 0; text-align: center;
+  color: #b6c2d2; font-size: 14px; }
 @media (max-width: 700px) {
   .footer-inner { flex-direction: column; gap: 18px; }
   .footer { padding: 20px 16px 14px; }
