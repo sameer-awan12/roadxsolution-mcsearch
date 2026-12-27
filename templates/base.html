@@ -15,6 +15,7 @@
 <meta name="twitter:title" content="RoadxSolutions — MC Scanner &amp; Dispatch Tools">
 <meta name="twitter:description" content="Search and verify US carriers by MC, USDOT, phone or company name. Check authority, cargo and expected truck type with live FMCSA data.">
 <meta name="twitter:image" content="{{ url_for('static', filename='roadx-logo.jpg', _external=True) }}">
+<link rel="icon" type="image/jpeg" href="{{ url_for('static', filename='roadx-logo.jpg') }}">
 <title>RoadxSolutions — {% block title %}Dashboard{% endblock %}</title>
 {# Theme pre-paint: theme.js runs synchronously in <head> (no defer/async)
    so it still blocks parsing and sets data-theme before first paint.
@@ -26,7 +27,8 @@
 {% if user %}
 <aside class="sidebar">
   <div class="brand">
-    <img class="brand-logo" src="{{ url_for('static', filename='roadx-logo.jpg') }}" alt="RoadX Solutions">
+    <img class="brand-logo logo-light" src="{{ url_for('static', filename='roadx-logo-light.png') }}" alt="RoadxSolutions">
+    <img class="brand-logo logo-dark" src="{{ url_for('static', filename='roadx-logo-dark.png') }}" alt="" aria-hidden="true">
     <div class="tag">MC Scanner &amp; Dispatch Tools</div>
   </div>
   <nav>
@@ -88,7 +90,8 @@
      search page had no header at all, only a floating toggle. #}
   <header class="public-header">
     <a class="public-brand" href="{{ url_for('carrier_search') }}">
-      <img class="public-logo" src="{{ url_for('static', filename='roadx-logo.jpg') }}" alt="RoadxSolutions">
+      <img class="public-logo logo-light" src="{{ url_for('static', filename='roadx-logo-light.png') }}" alt="">
+      <img class="public-logo logo-dark" src="{{ url_for('static', filename='roadx-logo-dark.png') }}" alt="" aria-hidden="true">
       <span>RoadxSolutions</span>
     </a>
     <nav class="public-nav" aria-label="Main">

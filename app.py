@@ -5,6 +5,7 @@ SAFER, keep qualified carriers, Motus USDOT checks, notes, pickup lines,
 reports and admin user management. Deployable on Render's free tier.
 """
 import concurrent.futures
+from collections import deque
 import csv
 import html
 import hmac
@@ -47,7 +48,9 @@ except ImportError:  # pragma: no cover - missing dependency
     Fernet = None
 
 import db as store
-from safer import check_mc, check_usdot, search_by_name, fetch_company_officer, fetch_inspections
+from safer import (check_mc, check_usdot, search_by_name,
+                   fetch_company_officer, fetch_inspections,
+                   cooldown_remaining)
 from commodity import (COMMODITIES, EQUIPMENT_COMMODITIES, commodity_names,
                         equipment_label, expected_trucks,
                         carrier_matches_commodity,
@@ -1559,12 +1562,15 @@ def _safe_check_usdot(usdot, cargo_types):
         return _failed_rec(usdot, exc)
 
 
-def _write_scan_result(user_id, scan_db_id, scan_id, rec):
+def _write_scan_result(user_id, scan_db_id, scan_id, rec,
+                       current_mc=None):
     """Persist one finished check: log + qualified/error rows + counters.
 
     Runs under the write lock — SQLite writes from parallel workers must
-    not interleave. current_mc tracks the highest MC finished so far
-    (resume continues from there; a stop mid-chunk can skip a few MCs).
+    not interleave. current_mc is the scan engine's contiguous
+    watermark (highest MC with every MC up to it final); resume
+    continues after it and never skips a still-retrying MC. Callers
+    that pass no watermark keep the old highest-finished behaviour.
     """
     mc = int(rec["mc_number"])
     with _DB_WRITE_LOCK:
@@ -1622,7 +1628,8 @@ def _write_scan_result(user_id, scan_db_id, scan_id, rec):
                 "UPDATE scans SET current_mc=MAX(COALESCE(current_mc,0),?),"
                 " checked=checked+1, qualified=qualified+?, errors=errors+?,"
                 " not_found=not_found+? WHERE id=?",
-                (mc, 1 if rec["qualified"] else 0,
+                (mc if current_mc is None else current_mc,
+                 1 if rec["qualified"] else 0,
                  1 if rec["status"] == "Error" else 0,
                  1 if rec["status"] == "Not Found" else 0, scan_db_id))
             conn.commit()
@@ -1630,7 +1637,8 @@ def _write_scan_result(user_id, scan_db_id, scan_id, rec):
             conn.close()
 
 
-def _count_scan_write_error(user_id, scan_db_id, scan_id, rec):
+def _count_scan_write_error(user_id, scan_db_id, scan_id, rec,
+                            current_mc=None):
     """Best-effort fallback when _write_scan_result itself fails: count
     that MC as an error so the scan keeps going and the user sees it.
     Never raises — a failure here must not kill the scan either."""
@@ -1652,7 +1660,8 @@ def _count_scan_write_error(user_id, scan_db_id, scan_id, rec):
                 conn.execute(
                     "UPDATE scans SET current_mc=MAX(COALESCE(current_mc,0),?),"
                     " checked=checked+1, errors=errors+1 WHERE id=?",
-                    (mc_int, scan_db_id))
+                    (mc_int if current_mc is None else current_mc,
+                     scan_db_id))
                 conn.commit()
             finally:
                 conn.close()
@@ -1661,57 +1670,145 @@ def _count_scan_write_error(user_id, scan_db_id, scan_id, rec):
                              scan_id, mc)
 
 
+# --- scan retry queue ------------------------------------------------------
+# A fetch Error during a scan is usually transient — above all SAFER
+# rate-limiting/blocking the egress IP after ~500 fast checks (HTTP
+# 403/429). Recording those MCs as final Errors and marching on was the
+# "500 ke baad sab error" bug: the whole rest of the range errored and
+# hammering the blocked IP made the block longer. Now a failed MC goes
+# back into the retry queue: rate-limited MCs pause the whole scan for
+# the shared SAFER cooldown (safer.cooldown_remaining) and are retried
+# first when it lifts; other fetch errors retry at the end of the queue
+# while other MCs proceed. Only after SCAN_MAX_ATTEMPTS real attempts
+# is an MC recorded as a final Error. Counters (checked/qualified/
+# errors) move only on the final result, never per retry.
+try:
+    SCAN_MAX_ATTEMPTS = max(
+        1, int(os.environ.get("ROAD_SCAN_MAX_ATTEMPTS", "5")))
+except (TypeError, ValueError):
+    SCAN_MAX_ATTEMPTS = 5
+
+
+def _is_rate_limited(rec):
+    if rec.get("rate_limited") or rec.get("cooldown_rejected"):
+        return True
+    text = "%s %s" % (rec.get("note") or "", rec.get("error") or "")
+    return "HTTP 403" in text or "HTTP 429" in text
+
+
+def _retry_pause_seconds(attempt):
+    """How long the scan pauses before retrying rate-limited MCs: the
+    shared SAFER cooldown when one is running, else a small exponential
+    fallback (mocked/cooldown-free paths). ROAD_SCAN_RETRY_PAUSE sets
+    the fallback base in seconds (tests shrink it)."""
+    remaining = 0.0
+    try:
+        remaining = cooldown_remaining()
+    except Exception:
+        remaining = 0.0
+    if remaining > 0:
+        return remaining
+    try:
+        base = float(os.environ.get("ROAD_SCAN_RETRY_PAUSE", "5"))
+    except (TypeError, ValueError):
+        base = 5.0
+    return min(60.0, max(0.0, base) * (2 ** max(0, attempt - 1)))
+
+
 def run_scan(user_id, scan_db_id, scan_id, start_mc, end_mc, cargo_types,
              fleet=(None, None), commodity=None):
     """Background thread: walk an MC range, checking each against SAFER.
 
-    Checks run in parallel (ROAD_SCAN_WORKERS threads, default 5) with
-    rotating proxies — about 5-7 checks/sec instead of ~1/sec.
-    Submitted in small chunks so Stop stays responsive.
+    Sliding window: SCAN_WORKERS checks are always in flight and a
+    finished check is replaced immediately (the old chunk-of-10 barrier
+    let the slowest MC stall the other nine). Failed checks go to the
+    retry queue described above instead of becoming instant Errors.
 
-    fleet=(min_pu, max_pu) is the scan-time Fleet Size filter from the
-    Dashboard scan form: a carrier only qualifies when its power units
-    sit inside the range (None = no limit on that side).
-    commodity is the scan-time Commodity filter: a carrier only
-    qualifies when its SAFER cargo hauls that commodity (None/'' =
-    no filter)."""
+    current_mc is a contiguous watermark — the highest MC such that
+    every MC up to it has a final result — so Stop + Resume never
+    skips an MC that was still retrying/in flight (it may re-check a
+    few already-finished MCs after the watermark; writes dedupe).
+
+    fleet=(min_pu, max_pu) is the scan-time Fleet Size filter and
+    commodity the scan-time Commodity filter (see dashboard form)."""
     stop = RUNNING_SCANS[user_id]["stop"]
     started = time.time()
     try:
-        mcs = list(range(start_mc, end_mc + 1))
+        pending = deque(range(start_mc, end_mc + 1))
+        attempts = {}
+        completed = set()
+        watermark = start_mc - 1
+        pause_until = 0.0
+        in_flight = {}
+        last_demo_check = 0.0
         with concurrent.futures.ThreadPoolExecutor(
                 max_workers=SCAN_WORKERS) as ex:
-            for chunk_start in range(0, len(mcs), 10):
+            while pending or in_flight:
                 if stop.is_set():
                     break
-                # A demo trial can end while a scan is running — stop the
-                # run instead of letting it keep checking for free.
-                if _demo_expired_for(user_id):
-                    stop.set()
-                    break
-                chunk = mcs[chunk_start:chunk_start + 10]
-                futs = {ex.submit(_safe_check_mc, mc, cargo_types): mc
-                        for mc in chunk}
-                for fut in concurrent.futures.as_completed(futs):
-                    if stop.is_set():
-                        for f in futs:
-                            f.cancel()
+                # A demo trial can end while a scan is running — stop
+                # the run instead of checking for free (checked every
+                # few seconds; it is a DB read).
+                now = time.monotonic()
+                if now - last_demo_check >= 5.0:
+                    last_demo_check = now
+                    if _demo_expired_for(user_id):
+                        stop.set()
                         break
+                if now >= pause_until:
+                    while (pending and len(in_flight) < SCAN_WORKERS
+                           and not stop.is_set()):
+                        mc = pending.popleft()
+                        attempts[mc] = attempts.get(mc, 0) + 1
+                        in_flight[ex.submit(
+                            _safe_check_mc, mc, cargo_types)] = mc
+                if not in_flight:
+                    # Paused for the SAFER cooldown with nothing
+                    # running: wait stop-aware, then retry.
+                    wait_s = max(0.0, pause_until - time.monotonic())
+                    if stop.wait(timeout=min(wait_s, 0.5)):
+                        break
+                    continue
+                done, _ = concurrent.futures.wait(
+                    in_flight, timeout=0.5,
+                    return_when=concurrent.futures.FIRST_COMPLETED)
+                for fut in done:
+                    mc = in_flight.pop(fut)
+                    if stop.is_set():
+                        continue  # discarded; resume re-checks it
                     rec = fut.result()
+                    if rec.get("status") == "Error":
+                        if rec.get("cooldown_rejected"):
+                            # Never reached SAFER (all IPs cooling):
+                            # does not burn an attempt.
+                            attempts[mc] = max(0, attempts.get(mc, 1) - 1)
+                            pending.appendleft(mc)
+                            pause_until = max(
+                                pause_until,
+                                time.monotonic()
+                                + _retry_pause_seconds(attempts[mc] + 1))
+                            continue
+                        if attempts.get(mc, 1) < SCAN_MAX_ATTEMPTS:
+                            if _is_rate_limited(rec):
+                                pending.appendleft(mc)
+                                pause_until = max(
+                                    pause_until,
+                                    time.monotonic()
+                                    + _retry_pause_seconds(attempts[mc]))
+                            else:
+                                # Transient fetch error: retry at the
+                                # end while other MCs proceed.
+                                pending.append(mc)
+                            continue
                     if rec.get("qualified"):
-                        # Scan-time Commodity filter: an otherwise
-                        # qualified carrier whose SAFER cargo does not
-                        # haul the selected commodity is skipped, not
-                        # qualified.
+                        # Scan-time Commodity filter (see docstring).
                         if commodity and not carrier_matches_commodity(
                                 rec.get("cargo_carried") or [], commodity):
                             rec["qualified"] = False
                             rec["status"] = "Skip — Cargo mismatch"
                             rec["note"] = ("Does not haul %s" % commodity)
                     if rec.get("qualified"):
-                        # Scan-time Fleet Size filter: an otherwise
-                        # qualified carrier outside the set power-units
-                        # range is skipped, not qualified.
+                        # Scan-time Fleet Size filter (see docstring).
                         min_pu, max_pu = fleet
                         if not _fleet_in_range(rec.get("power_units"),
                                                min_pu, max_pu):
@@ -1727,20 +1824,24 @@ def run_scan(user_id, scan_db_id, scan_id, start_mc, end_mc, cargo_types,
                                            " outside the %s range"
                                            % (rec.get("power_units")
                                               or "unknown", rng))
+                    completed.add(mc)
+                    while watermark + 1 in completed:
+                        watermark += 1
+                        completed.discard(watermark)
                     try:
-                        _write_scan_result(user_id, scan_db_id, scan_id, rec)
+                        _write_scan_result(user_id, scan_db_id, scan_id,
+                                           rec, current_mc=watermark)
                     except Exception:
-                        # Audit fix 5: one failed write used to kill the
-                        # whole scan silently (and the scan still showed
-                        # "Completed"). Log it, count the MC as an error,
-                        # and keep checking the rest.
+                        # One failed write must not kill the scan: count
+                        # that MC as a final error and keep going.
                         app.logger.exception(
                             "Scan %s: failed to write result for MC %s",
                             scan_id, rec.get("mc_number"))
-                        _count_scan_write_error(user_id, scan_db_id, scan_id,
-                                                rec)
-                if stop.is_set():
-                    break
+                        _count_scan_write_error(
+                            user_id, scan_db_id, scan_id, rec,
+                            current_mc=watermark)
+            for fut in in_flight:
+                fut.cancel()
     finally:
         duration = int(time.time() - started)
         status = "Stopped" if stop.is_set() else "Completed"
@@ -1821,32 +1922,67 @@ def _write_motus_result(user_id, run_db_id, kind, usdot, rec):
 def run_motus(user_id, run_db_id, kind, usdots, cargo_types):
     """Background thread: check a pasted list of USDOTs against SAFER.
 
-    Same parallel + proxy engine as run_scan, in small chunks.
-    """
+    Same sliding-window + retry-queue engine as run_scan: a finished
+    check is replaced immediately, rate-limited USDOTs pause the run
+    for the SAFER cooldown and retry instead of becoming Errors, and
+    only a USDOT that exhausts SCAN_MAX_ATTEMPTS is a final Error.
+    Counters move only on final results."""
     stop = RUNNING_MOTUS[user_id]["stop"]
     try:
+        pending = deque(enumerate(usdots))
+        attempts = {}
+        pause_until = 0.0
+        in_flight = {}
         with concurrent.futures.ThreadPoolExecutor(
                 max_workers=SCAN_WORKERS) as ex:
-            for chunk_start in range(0, len(usdots), 10):
+            while pending or in_flight:
                 if stop.is_set():
                     break
-                # A demo trial can end while a run is going — stop the run
-                # instead of letting it keep checking for free.
-                if _demo_expired_for(user_id):
-                    stop.set()
-                    break
-                chunk = usdots[chunk_start:chunk_start + 10]
-                futs = {ex.submit(_safe_check_usdot, u, cargo_types): u
-                        for u in chunk}
-                for fut in concurrent.futures.as_completed(futs):
-                    if stop.is_set():
-                        for f in futs:
-                            f.cancel()
+                if time.monotonic() >= pause_until:
+                    while (pending and len(in_flight) < SCAN_WORKERS
+                           and not stop.is_set()):
+                        idx, usdot = pending.popleft()
+                        attempts[idx] = attempts.get(idx, 0) + 1
+                        in_flight[ex.submit(
+                            _safe_check_usdot, usdot,
+                            cargo_types)] = (idx, usdot)
+                if not in_flight:
+                    wait_s = max(0.0, pause_until - time.monotonic())
+                    if stop.wait(timeout=min(wait_s, 0.5)):
                         break
+                    continue
+                done, _ = concurrent.futures.wait(
+                    in_flight, timeout=0.5,
+                    return_when=concurrent.futures.FIRST_COMPLETED)
+                for fut in done:
+                    idx, usdot = in_flight.pop(fut)
+                    if stop.is_set():
+                        continue
+                    rec = fut.result()
+                    if rec.get("status") == "Error":
+                        if rec.get("cooldown_rejected"):
+                            attempts[idx] = max(
+                                0, attempts.get(idx, 1) - 1)
+                            pending.appendleft((idx, usdot))
+                            pause_until = max(
+                                pause_until,
+                                time.monotonic()
+                                + _retry_pause_seconds(attempts[idx] + 1))
+                            continue
+                        if attempts.get(idx, 1) < SCAN_MAX_ATTEMPTS:
+                            if _is_rate_limited(rec):
+                                pending.appendleft((idx, usdot))
+                                pause_until = max(
+                                    pause_until,
+                                    time.monotonic()
+                                    + _retry_pause_seconds(attempts[idx]))
+                            else:
+                                pending.append((idx, usdot))
+                            continue
                     _write_motus_result(user_id, run_db_id, kind,
-                                        futs[fut], fut.result())
-                if stop.is_set():
-                    break
+                                        usdot, rec)
+            for fut in in_flight:
+                fut.cancel()
     finally:
         conn = store.connect()
         try:
@@ -4270,13 +4406,13 @@ def _daily_chart_svg(daily):
                       (1, str(max_v))):
         y = top + ph - frac * ph
         parts.append('<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" '
-                     'stroke="#e5e7eb" stroke-width="1"/>' % (left, y, w - right, y))
-        parts.append('<text x="%d" y="%.1f" font-size="10" fill="#6b7280" '
+                     'class="chart-grid" stroke-width="1"/>' % (left, y, w - right, y))
+        parts.append('<text x="%d" y="%.1f" font-size="10" class="chart-label" '
                      'text-anchor="end">%s</text>' % (left - 5, y + 3, lab))
     # Right (rate %) axis labels.
     for pct in (0, 50, 100):
         y = y_rate(pct)
-        parts.append('<text x="%d" y="%.1f" font-size="10" fill="#d21f2b" '
+        parts.append('<text x="%d" y="%.1f" font-size="10" class="chart-rate-label" '
                      'text-anchor="start">%d%%</text>' % (w - right + 5, y + 3, pct))
     for i, r in enumerate(rows):
         cx = left + slot * i + slot / 2
@@ -4284,23 +4420,23 @@ def _daily_chart_svg(daily):
         x2 = cx + 1
         yc, yq = y_count(r["checked"]), y_count(r["qualified"])
         parts.append('<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" '
-                     'fill="#2563eb"><title>%s: %d scanned</title></rect>'
+                     'class="chart-bar-scanned"><title>%s: %d scanned</title></rect>'
                      % (x1, yc, bar_w, top + ph - yc,
                         html.escape(r["d"]), r["checked"]))
         parts.append('<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" '
-                     'fill="#16a34a"><title>%s: %d qualified</title></rect>'
+                     'class="chart-bar-qualified"><title>%s: %d qualified</title></rect>'
                      % (x2, yq, bar_w, top + ph - yq,
                         html.escape(r["d"]), r["qualified"]))
-        parts.append('<text x="%.1f" y="%d" font-size="10" fill="#6b7280" '
+        parts.append('<text x="%.1f" y="%d" font-size="10" class="chart-label" '
                      'text-anchor="middle">%s</text>'
                      % (cx, h - 8, html.escape(r["d"][5:])))
     pts = " ".join("%.1f,%.1f" % (left + slot * i + slot / 2, y_rate(r["rate"]))
                    for i, r in enumerate(rows))
-    parts.append('<polyline points="%s" fill="none" stroke="#d21f2b" '
+    parts.append('<polyline points="%s" fill="none" class="chart-rate-line" '
                  'stroke-width="2"/>' % pts)
     for i, r in enumerate(rows):
         cx = left + slot * i + slot / 2
-        parts.append('<circle cx="%.1f" cy="%.1f" r="3" fill="#d21f2b">'
+        parts.append('<circle cx="%.1f" cy="%.1f" r="3" class="chart-rate-dot">'
                      '<title>%s: %.0f%% qualified</title></circle>'
                      % (cx, y_rate(r["rate"]), html.escape(r["d"]), r["rate"]))
     parts.append('</svg>')

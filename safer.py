@@ -4,19 +4,19 @@ Uses the public SAFER query endpoint:
   https://safer.fmcsa.dot.gov/query.asp?searchtype=ANY
     &query_type=queryCarrierSnapshot&query_param=MC_MX|USDOT&query_string=<id>
 
-Be polite to SAFER: sequential fetches per worker, a short delay between
-requests, timeouts, and exponential-ish backoff on 429/503/5xx before
-giving up. Bulk scans go through rotating proxies (like the original
-site) so one IP never hammers SAFER; single searches go DIRECT FIRST
-(a working direct call takes ~4 s, blind proxy rotation was costing
-~30 s) and only fall back to proxies when direct fails. The proxy
-pool itself is health-checked once per cache TTL — dead/slow
-proxies never reach the rotation. There is no free proxy list:
-ROAD_PROXIES pins proxies explicitly, otherwise fetches go direct.
-HTTP 403 (SAFER refusing the server's egress IP) is also retryable:
-when ROAD_SAFER_RELAY_URL is set (a Cloudflare Worker — see
-cloudflare-worker.js), the relay is the last-resort attempt, on a
-different egress IP.
+Egress IPs (SAFER rate-limits/blocks a single IP after a burst):
+scan/bulk fetches try proxies (ROAD_PROXIES, rotated) -> direct ->
+relays (ROAD_SAFER_RELAY_URLS, comma-separated, round-robin; the older
+single ROAD_SAFER_RELAY_URL still works). Single searches go direct
+first and only fall back to proxies/relays when direct fails. A
+403/429 cools that one egress down (exponential, capped) and the fetch
+rotates to the next IP; when every egress is cooling, scan fetches
+return rate_limited without touching SAFER and the scan engine pauses
+and retries those MCs instead of recording Errors. Connections are
+pooled in one shared requests.Session. There is no free proxy list:
+ROAD_PROXIES pins proxies explicitly, otherwise fetches go
+direct/relay. Each relay must run on a different service/account to
+actually add an IP (see cloudflare-worker.js).
 """
 import concurrent.futures
 import copy
@@ -40,9 +40,195 @@ HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
 }
-DELAY = 0.6          # seconds between SAFER requests per worker (plus jitter)
+DELAY = 0.15         # seconds between SAFER requests per worker (plus jitter)
+try:
+    DELAY = max(0.0, float(os.environ.get("ROAD_SAFER_DELAY", DELAY)))
+except (TypeError, ValueError):
+    pass
 MAX_RETRIES = 3
 BACKOFF = (5, 15, 30)  # seconds per retry on 429/503/5xx or network error
+
+# --- SAFER relays (extra egress IPs) ---------------------------------------
+# SAFER answers HTTP 403 to Render's shared egress IP (verified live
+# 2026-11-22) and rate-limits any single IP after a burst of scan
+# requests. Each relay is a tiny forwarder (see cloudflare-worker.js) on
+# a DIFFERENT egress IP, so a blocked IP does not stop the scan.
+# Configure one or many, comma-separated:
+#   ROAD_SAFER_RELAY_URLS=https://relay1.example,https://relay2.example
+# The older single ROAD_SAFER_RELAY_URL still works; when both are set
+# both are used, de-duplicated. IMPORTANT: relays only add IPs when each
+# runs on a different service/account — several relays on the same
+# account/egress still share one IP and get blocked together.
+# Read per call so tests / a dashboard env change need no reimport.
+
+
+def _safer_relay_urls():
+    urls = []
+    for env_name in ("ROAD_SAFER_RELAY_URLS", "ROAD_SAFER_RELAY_URL"):
+        raw = os.environ.get(env_name, "")
+        for part in raw.split(","):
+            url = part.strip().rstrip("/")
+            if url and url not in urls:
+                urls.append(url)
+    return urls
+
+
+def _safer_relay_url():
+    """First configured relay URL, or '' (back-compat single-relay API)."""
+    urls = _safer_relay_urls()
+    return urls[0] if urls else ""
+
+
+# Round-robin cursor so consecutive fetches start from different relays
+# and load does not pile onto the first relay's IP.
+_RELAY_ROTATION = {"idx": 0, "lock": threading.Lock()}
+
+
+def _relay_attempt_order():
+    """Configured relay URLs, rotated round-robin for this fetch."""
+    urls = _safer_relay_urls()
+    if len(urls) < 2:
+        return urls
+    with _RELAY_ROTATION["lock"]:
+        start = _RELAY_ROTATION["idx"] % len(urls)
+        _RELAY_ROTATION["idx"] += 1
+    return urls[start:] + urls[:start]
+
+
+def _relay_headers():
+    """Headers for a relay request: browser headers plus the shared
+    secret the Worker checks (X-Roadx-Relay-Secret), when
+    ROAD_RELAY_SECRET is set in the environment. When unset, no secret
+    header is sent, so an older plain Worker (no secret configured)
+    keeps working — set the same secret on the app and on every relay
+    Worker to stop anyone who learns a relay URL from burning its
+    free quota. The secret is never committed to the repo."""
+    headers = dict(HEADERS)
+    secret = (os.environ.get("ROAD_RELAY_SECRET") or "").strip()
+    if secret:
+        headers["X-Roadx-Relay-Secret"] = secret
+    return headers
+
+
+# --- per-egress SAFER cooldown (circuit breaker) ---------------------------
+# SAFER rate-limits / blocks an egress IP after a burst of scan requests
+# (~500 fast checks from one IP): from then on EVERY check through that
+# IP answers HTTP 403/429. Without a cooldown the scan kept hammering
+# the blocked IP, every remaining MC was recorded as an Error, and the
+# block only got longer. Now a 403/429 trips a cooldown for THAT egress
+# only (direct / each relay / each proxy; exponential base, 2x, 4x, ...
+# capped): fetches skip cooling egresses and try the next IP, and only
+# when every egress is cooling does a scan/bulk fetch return a
+# rate_limited error immediately WITHOUT touching SAFER — the scan
+# engine then pauses and retries those MCs after the cooldown instead
+# of recording them as Errors (see app.run_scan). A successful SAFER
+# answer resets that egress's strike count. Single searches
+# (direct_first=True) are exempt from the entry check — one explicit
+# user search still tries direct + relays and fails fast — but their
+# 403/429 still trips the cooldown for the scans. Tune / shrink in
+# tests with ROAD_SAFER_COOLDOWN_BASE / ROAD_SAFER_COOLDOWN_MAX (seconds,
+# read per trip so tests can set tiny values without reimporting).
+_COOLDOWNS = {}   # egress key -> {"until": monotonic, "strikes": int}
+_COOLDOWN_LOCK = threading.Lock()
+
+
+def _egress_key(kind, value):
+    return "direct" if kind == "direct" else "%s:%s" % (kind, value)
+
+
+def _cooldown_seconds(strikes):
+    try:
+        base = float(os.environ.get("ROAD_SAFER_COOLDOWN_BASE", "30"))
+    except (TypeError, ValueError):
+        base = 30.0
+    try:
+        cap = float(os.environ.get("ROAD_SAFER_COOLDOWN_MAX", "240"))
+    except (TypeError, ValueError):
+        cap = 240.0
+    base = max(0.0, base)
+    cap = max(base, cap)
+    return min(cap, base * (2 ** max(0, strikes - 1)))
+
+
+def _cooldown_trip(key):
+    """Record a SAFER 403/429 for one egress: start/extend its cooldown.
+    Returns the cooldown length in seconds."""
+    with _COOLDOWN_LOCK:
+        entry = _COOLDOWNS.setdefault(key, {"until": 0.0, "strikes": 0})
+        entry["strikes"] += 1
+        secs = _cooldown_seconds(entry["strikes"])
+        entry["until"] = max(entry["until"], time.monotonic() + secs)
+        return secs
+
+
+def _egress_cooling(key):
+    with _COOLDOWN_LOCK:
+        entry = _COOLDOWNS.get(key)
+        return bool(entry and entry["until"] > time.monotonic())
+
+
+def cooldown_remaining():
+    """Seconds until at least one egress (direct / a relay / a known
+    proxy) is usable again; 0 when any egress is already available.
+    The scan engine pauses for this long when every IP is blocked."""
+    keys = {"direct"}
+    keys.update("relay:" + u for u in _safer_relay_urls())
+    now = time.monotonic()
+    with _COOLDOWN_LOCK:
+        keys.update(k for k in _COOLDOWNS if k.startswith("proxy:"))
+        remaining = []
+        for key in keys:
+            entry = _COOLDOWNS.get(key)
+            left = (entry["until"] - now) if entry else 0.0
+            if left <= 0:
+                return 0.0
+            remaining.append(left)
+    return min(remaining) if remaining else 0.0
+
+
+def _cooldown_reset(key):
+    with _COOLDOWN_LOCK:
+        _COOLDOWNS.pop(key, None)
+
+
+def clear_cooldown():
+    """Reset every egress cooldown (tests / admin recovery)."""
+    with _COOLDOWN_LOCK:
+        _COOLDOWNS.clear()
+
+
+# --- pooled HTTP session ---------------------------------------------------
+# requests.get() opens a fresh TCP+TLS connection for every SAFER check;
+# at scan volume that handshake is a large slice of each check's time.
+# One shared Session reuses pooled connections (urllib3's pool is
+# thread-safe; we send no cookies, so sharing across scan workers is
+# safe). The pool is sized well past the scan worker count so an
+# abandoned hung attempt (see _request_with_deadline) cannot starve it.
+# Tests stub requests.get — honour a replaced requests.get so those
+# doubles keep working; production always uses the pooled session.
+_ORIGINAL_REQUESTS_GET = requests.get
+_SESSION = None
+_SESSION_LOCK = threading.Lock()
+
+
+def _pooled_session():
+    global _SESSION
+    if _SESSION is None:
+        with _SESSION_LOCK:
+            if _SESSION is None:
+                session = requests.Session()
+                adapter = requests.adapters.HTTPAdapter(
+                    pool_connections=8, pool_maxsize=32, max_retries=0)
+                session.mount("http://", adapter)
+                session.mount("https://", adapter)
+                _SESSION = session
+    return _SESSION
+
+
+def _http_get(url, **kwargs):
+    if requests.get is not _ORIGINAL_REQUESTS_GET:
+        return requests.get(url, **kwargs)
+    return _pooled_session().get(url, **kwargs)
 
 # --- hard fetch deadlines ------------------------------------------------
 # Render logs (2026-11-21) proved the `requests` timeout does NOT bound
@@ -210,24 +396,6 @@ def _next_proxy(proxies):
         proxy = proxies[_PROXY_POOL["idx"] % len(proxies)]
         _PROXY_POOL["idx"] += 1
     return proxy
-
-# --- SAFER relay (Cloudflare Worker, free tier) ---------------------------
-# SAFER answers HTTP 403 to Render's shared egress IP (verified live
-# 2026-11-22: every search 403s from Render while the identical request
-# returns 200 from any other IP). A relay on a different egress IP
-# restores service: set ROAD_SAFER_RELAY_URL to a Cloudflare Worker
-# URL (see cloudflare-worker.js) and SAFER fetches fall back to it
-# when the direct request is blocked. Direct is always tried first,
-# so the relay costs nothing while Render is unblocked, and the relay
-# is a plain path+query forwarder — it never sees credentials, only
-# public MC/USDOT numbers.
-_RELAY_SENTINEL = "RELAY"
-
-
-def _safer_relay_url():
-    """Relay base URL from the environment (empty = no relay). Read
-    per call so tests can set it without reimporting."""
-    return os.environ.get("ROAD_SAFER_RELAY_URL", "").strip().rstrip("/")
 
 # --- SAFER snapshot cache (single / bulk searches only) -------------------
 # A repeat search for the same MC/USDOT hits this in-memory cache instead
@@ -434,28 +602,106 @@ def parse_snapshot(html, mc_number):
     return rec
 
 
+# --- egress attempt plan ---------------------------------------------------
+# One fetch tries each egress IP at most once, in this order:
+#   scan / bulk (direct_first=False): proxies (rotated, up to
+#     MAX_RETRIES) -> direct -> relays (round-robin). Proxies first so
+#     bulk volume spreads over IPs; relays last as extra IPs.
+#   single search (direct_first=True): direct first (fast when Render's
+#     IP is not blocked); proxies + relays are loaded lazily only when
+#     direct fails, so the happy path pays no proxy-validation cost.
+# Egresses in cooldown (recent 403/429) are skipped in scan/bulk mode;
+# a single explicit search tries each egress once regardless (fails
+# fast, per-IP rate-limited in app.py). When every egress is cooling,
+# a scan/bulk fetch returns rate_limited immediately without touching
+# SAFER and the scan engine pauses + retries (app.run_scan).
+
+
+def _attempt_plan(direct_first):
+    """(attempts, extend) — attempts is a list of (kind, value) egresses;
+    extend(attempts) lazily appends proxies + relays (single searches)."""
+    attempts = []
+    seen = set()
+
+    def _add(kind, value, skip_cooling=None):
+        # Scan/bulk skips cooling egresses; a single explicit search
+        # (direct_first) tries each egress once regardless — it fails
+        # fast, is rate-limited per user IP in app.py, and a success
+        # resets that egress's cooldown early.
+        if skip_cooling is None:
+            skip_cooling = not direct_first
+        key = _egress_key(kind, value)
+        if key in seen:
+            return
+        if skip_cooling and _egress_cooling(key):
+            return
+        seen.add(key)
+        attempts.append((kind, value))
+
+    def _add_proxies_and_relays():
+        proxies = _load_proxies()
+        for _ in range(MAX_RETRIES):
+            proxy = _next_proxy(proxies)
+            if proxy:
+                _add("proxy", proxy)
+        for url in _relay_attempt_order():
+            _add("relay", url)
+
+    if direct_first:
+        _add("direct", None)
+        extended = []
+
+        def extend():
+            if not extended:
+                extended.append(True)
+                _add_proxies_and_relays()
+    else:
+        proxies = _load_proxies()
+        for _ in range(MAX_RETRIES):
+            proxy = _next_proxy(proxies)
+            if proxy:
+                _add("proxy", proxy)
+        _add("direct", None)
+        for url in _relay_attempt_order():
+            _add("relay", url)
+
+        def extend():
+            pass
+
+    return attempts, extend
+
+
+def _egress_request(kind, value, params):
+    """One SAFER GET through one egress. Returns the response."""
+    url = SAFER_URL
+    req_proxies = None
+    req_headers = HEADERS
+    if kind == "relay":
+        url = value + "/query.asp"
+        req_headers = _relay_headers()
+    elif kind == "proxy":
+        req_proxies = {"http": value, "https": value}
+    return _http_get(url, params=params, headers=req_headers,
+                     timeout=(SAFER_CONNECT_TIMEOUT, SAFER_READ_TIMEOUT),
+                     proxies=req_proxies)
+
+
 def fetch_snapshot(identifier, param="MC_MX", delay=DELAY,
                    direct_first=False, use_cache=True):
     """Fetch one SAFER snapshot. Returns (record_dict, error_or_None).
 
-    record_dict has the parse_snapshot shape plus:
-      fetch_error (bool), error (str), qualified (bool),
-      status (one of Qualified / Not Found / Skip — ... / Error),
-      note (str).
-    Classification happens in classify(); this function only fetches.
+    record_dict has the parse_snapshot shape plus fetch_error, error,
+    rate_limited / cooldown_rejected flags, and (after classify in
+    check_mc/check_usdot) qualified, status, note.
 
     use_cache=True (single / bulk searches): a successful, found
     record is served from the 15-minute in-memory cache on repeat
-    lookups. use_cache=False (scans): always fetch live — see the
-    cache comment above.
+    lookups. use_cache=False (scans): always fetch live.
 
-    direct_first=True (single searches): try the direct connection
-    first — a working direct call takes ~4 s, while blind proxy
-    rotation was costing ~30 s — and only fall back to the
-    health-checked proxy pool when direct fails. The pool is loaded
-    lazily, after direct fails, so the happy path never pays the
-    validation cost. direct_first=False (bulk scans): the old order —
-    proxies first, direct last — so one IP never hammers SAFER.
+    direct_first=True (single searches): direct first, proxies/relays
+    only on failure. False (scans/bulk): proxies -> direct -> relays,
+    skipping any egress in cooldown; all cooling = instant
+    rate_limited result, no SAFER request at all.
     """
     cache_key = (param, str(identifier))
     if use_cache:
@@ -468,95 +714,66 @@ def fetch_snapshot(identifier, param="MC_MX", delay=DELAY,
         "query_param": param,
         "query_string": str(identifier),
     }
-    # Attempt plan: direct-first for single searches, proxy rotation
-    # for bulk scans (see docstring). In direct-first mode the proxy
-    # list stays unloaded until direct actually fails.
-    proxies = None if direct_first else _load_proxies()
-    attempts = [None] if direct_first else []
-    seen = set()
-    if not direct_first:
-        for _ in range(MAX_RETRIES):
-            p = _next_proxy(proxies)
-            if p and p not in seen:
-                attempts.append(p)
-                seen.add(p)
-        attempts.append(None)  # direct
-        if _safer_relay_url():
-            attempts.append(_RELAY_SENTINEL)  # last resort: other egress IP
-    proxies_loaded = not direct_first
-
-    def _maybe_load_proxies():
-        """Direct-first only: on the first failed direct attempt, load
-        the health-checked proxy pool and append fresh proxies to the
-        attempt list (plus the relay, when configured, as the last
-        resort). No-op in proxy-first mode (pool already loaded) and
-        on later calls (pool already appended)."""
-        nonlocal proxies_loaded
-        if not direct_first or proxies_loaded:
-            return
-        proxies_loaded = True
-        pool = _load_proxies()
-        for _ in range(MAX_RETRIES):
-            p = _next_proxy(pool)
-            if p and p not in seen:
-                attempts.append(p)
-                seen.add(p)
-        if _safer_relay_url():
-            attempts.append(_RELAY_SENTINEL)
+    attempts, extend = _attempt_plan(direct_first)
+    if not attempts:
+        # Every egress IP is in cooldown: do not touch SAFER. The scan
+        # engine pauses for cooldown_remaining() and retries this MC;
+        # it must not be recorded as a final Error yet.
+        err = ("HTTP 403 from SAFER (all egress IPs are cooling down "
+               "after rate-limiting; retry after the cooldown)")
+        rec = _error_record(identifier, err)
+        rec["rate_limited"] = True
+        rec["cooldown_rejected"] = True
+        return rec, err
 
     last_err = None
+    rate_limited = False
     started = time.time()
     attempt = 0
     while attempt < len(attempts):
-        proxy = attempts[attempt]
+        kind, value = attempts[attempt]
         attempt += 1
-        # Whole-call budget: the sum of hung attempts can never exceed
+        # Whole-call budget: hung attempts can never exceed
         # SAFER_TOTAL_BUDGET, so one lookup cannot stall its request.
         remaining = SAFER_TOTAL_BUDGET - (time.time() - started)
         if remaining <= 0:
             break
-        req_proxies = None
-        url = SAFER_URL
-        if proxy == _RELAY_SENTINEL:
-            # Relay: same path+query, different egress IP, no proxy.
-            url = _safer_relay_url() + "/query.asp"
-        elif proxy:
-            req_proxies = {"http": proxy, "https": proxy}
         resp, err, timed_out = _request_with_deadline(
-            lambda _rp=req_proxies, _u=url: requests.get(
-                _u, params=params, headers=HEADERS,
-                timeout=(SAFER_CONNECT_TIMEOUT, SAFER_READ_TIMEOUT),
-                proxies=_rp),
+            lambda _k=kind, _v=value: _egress_request(_k, _v, params),
             deadline=min(SAFER_ATTEMPT_DEADLINE, remaining))
         if timed_out:
-            # The connect/TLS handshake stalled past the hard deadline.
             last_err = "Fetch timed out (connection stalled)"
-            if proxy is not None and not direct_first:
-                # A hung proxy is never going to answer: skip any
-                # remaining proxies and go straight to the direct attempt
-                # (and the relay, when configured, as the last resort).
-                attempts = attempts[:attempt] + [None]
-                if _safer_relay_url() \
-                        and _RELAY_SENTINEL not in attempts:
-                    attempts.append(_RELAY_SENTINEL)
-            # In direct-first mode a stalled attempt just falls through
-            # to the next one (proxy fallback, or the error below).
+            if kind == "proxy" and not direct_first:
+                # A hung proxy will never answer: drop the remaining
+                # proxies, keep direct + relays.
+                attempts = attempts[:attempt] + [
+                    a for a in attempts[attempt:] if a[0] != "proxy"]
         elif err is not None:
+            # Dead proxy / network error: rotate immediately — the next
+            # attempt is a different IP, waiting helps nothing.
             last_err = "Fetch error: %s" % err
-            # Dead proxy / network error: rotate immediately, no sleep —
-            # the next proxy is a different IP, so waiting helps nothing.
-        elif resp.status_code in (403, 429, 503) or resp.status_code >= 500:
-            # SAFER itself is refusing or rate-limiting: retry through
-            # a different IP. Load the proxy pool / relay first when
-            # direct just got refused, so the retry can go through one.
+        elif resp.status_code in (403, 429):
+            # This egress IP is blocked / rate-limited: cool THAT IP
+            # down and rotate to the next egress at once. No same-IP
+            # retry; when no egress is left, return rate_limited so
+            # the scan pauses and retries after the cooldown.
             last_err = "HTTP %s from SAFER" % resp.status_code
-            _maybe_load_proxies()
+            rate_limited = True
+            _cooldown_trip(_egress_key(kind, value))
+            extend()
             if attempt < len(attempts):
-                # A 403 means this IP is blocked: waiting helps nothing
-                # (the next attempt is a different IP), so rotate at
-                # once. 429/5xx keep the backoff.
-                wait = 0 if resp.status_code == 403 else \
-                    BACKOFF[min(attempt - 1, len(BACKOFF) - 1)]
+                continue
+            _log.warning("SAFER fetch failed for %s %s: %s",
+                         param, identifier, last_err)
+            rec = _error_record(identifier, last_err)
+            rec["rate_limited"] = True
+            return rec, last_err
+        elif resp.status_code == 503 or resp.status_code >= 500:
+            # SAFER itself is struggling: keep the backoff between IPs.
+            last_err = "HTTP %s from SAFER" % resp.status_code
+            extend()
+            if attempt < len(attempts):
+                wait = BACKOFF[min(attempt - 1, len(BACKOFF) - 1)]
                 remaining = SAFER_TOTAL_BUDGET - (time.time() - started)
                 if remaining <= 0:
                     break
@@ -571,22 +788,23 @@ def fetch_snapshot(identifier, param="MC_MX", delay=DELAY,
             except requests.RequestException as exc:
                 last_err = "Fetch error: %s" % exc
             else:
+                _cooldown_reset(_egress_key(kind, value))
                 rec = parse_snapshot(resp.text, identifier)
                 rec["fetch_error"] = False
                 rec["error"] = ""
+                rec["rate_limited"] = False
+                rec["cooldown_rejected"] = False
                 if use_cache and rec.get("found"):
-                    # Cache only successful, found records — never
-                    # errors or "not found" (see the cache comment).
                     _snapshot_cache_put(cache_key, rec)
                 if delay:
-                    time.sleep(delay + random.uniform(0, 0.4))
+                    time.sleep(delay + random.uniform(0, 0.1))
                 return rec, None
-        # Direct failed in direct-first mode: load the (health-checked)
-        # proxy pool now and append fresh proxies to the attempt list.
-        _maybe_load_proxies()
+        extend()
     _log.warning("SAFER fetch failed for %s %s: %s",
                  param, identifier, last_err or "Fetch error")
-    return _error_record(identifier, last_err or "Fetch error"), last_err
+    rec = _error_record(identifier, last_err or "Fetch error")
+    rec["rate_limited"] = rate_limited
+    return rec, last_err
 
 
 def _error_record(identifier, error):
@@ -597,6 +815,7 @@ def _error_record(identifier, error):
         "address_line1": "", "city": "", "state": "", "phone": "",
         "power_units": "", "cargo_carried": [], "cargo_categories": [],
         "raw_title": "", "fetch_error": True, "error": error or "Fetch error",
+        "rate_limited": False, "cooldown_rejected": False,
     }
 
 
@@ -666,7 +885,7 @@ def fetch_company_officer(dot_number):
         # (Render logs 2026-11-21, 10:26 UTC). Failure just means
         # "no owner shown" — never a hang.
         r, _err, _timed_out = _request_with_deadline(
-            lambda: requests.get(CENSUS_URL, params={
+            lambda: _http_get(CENSUS_URL, params={
                 "dot_number": dot,
                 "$select": "company_officer_1,company_officer_2",
                 "$limit": "1",
@@ -836,7 +1055,7 @@ def _parse_inspection_event(html):
 def _sms_get(url, deadline):
     """One SMS GET with a hard deadline. Returns (status, text)."""
     r, _err, _timed_out = _request_with_deadline(
-        lambda: requests.get(url, headers=SMS_HEADERS,
+        lambda: _http_get(url, headers=SMS_HEADERS,
                              timeout=(5, deadline)),
         deadline=deadline)
     if r is None:
@@ -997,12 +1216,9 @@ def search_by_name(name, limit=50, direct_first=False):
     query_param — SAFER treats it as an MC/MX number search and
     returns 'RECORD NOT FOUND'.)
 
-    Returns (matches, error_or_None). An empty match list with no
-    error means SAFER found nobody under that name.
-
-    direct_first=True (single searches): direct first, proxy pool
-    only on direct failure — same as fetch_snapshot. False (bulk):
-    proxies first, direct last.
+    Returns (matches, error_or_None). Same egress order / cooldown
+    rules as fetch_snapshot: single searches direct first, then
+    proxies + relays; a 403/429 cools that egress down and rotates.
     """
     params = {
         "searchtype": "ANY",
@@ -1010,83 +1226,51 @@ def search_by_name(name, limit=50, direct_first=False):
         "query_param": "NAME",
         "query_string": name,
     }
-    proxies = None if direct_first else _load_proxies()
-    attempts = [None] if direct_first else []
-    seen = set()
-    if not direct_first:
-        for _ in range(MAX_RETRIES):
-            p = _next_proxy(proxies)
-            if p and p not in seen:
-                attempts.append(p)
-                seen.add(p)
-        attempts.append(None)  # final direct attempt
-        if _safer_relay_url():
-            attempts.append(_RELAY_SENTINEL)  # last resort: other egress IP
-    proxies_loaded = not direct_first
-
-    def _maybe_load_proxies():
-        """Direct-first only: on the first failed direct attempt, load
-        the health-checked proxy pool and append fresh proxies (plus
-        the relay, when configured, as the last resort)."""
-        nonlocal proxies_loaded
-        if not direct_first or proxies_loaded:
-            return
-        proxies_loaded = True
-        pool = _load_proxies()
-        for _ in range(MAX_RETRIES):
-            p = _next_proxy(pool)
-            if p and p not in seen:
-                attempts.append(p)
-                seen.add(p)
-        if _safer_relay_url():
-            attempts.append(_RELAY_SENTINEL)
+    attempts, extend = _attempt_plan(direct_first)
+    if not attempts:
+        return [], ("HTTP 403 from SAFER (all egress IPs are cooling "
+                    "down after rate-limiting; retry after the cooldown)")
 
     last_err = None
     started = time.time()
     attempt = 0
     while attempt < len(attempts):
-        proxy = attempts[attempt]
+        kind, value = attempts[attempt]
         attempt += 1
-        # Same hard budget as fetch_snapshot: one name search can never
-        # stall its request past SAFER_TOTAL_BUDGET.
         remaining = SAFER_TOTAL_BUDGET - (time.time() - started)
         if remaining <= 0:
             break
-        req_proxies = None
-        url = SAFER_URL
-        if proxy == _RELAY_SENTINEL:
-            # Relay: same path+query, different egress IP, no proxy.
-            url = _safer_relay_url() + "/query.asp"
-        elif proxy:
-            req_proxies = {"http": proxy, "https": proxy}
         resp, err, timed_out = _request_with_deadline(
-            lambda _rp=req_proxies, _u=url: requests.get(
-                _u, params=params, headers=HEADERS,
-                timeout=(SAFER_CONNECT_TIMEOUT, SAFER_READ_TIMEOUT),
-                proxies=_rp),
+            lambda _k=kind, _v=value: _egress_request(_k, _v, params),
             deadline=min(SAFER_ATTEMPT_DEADLINE, remaining))
         if timed_out:
             last_err = "Fetch timed out (connection stalled)"
-            if proxy is not None and not direct_first:
-                attempts = attempts[:attempt] + [None]
-                if _safer_relay_url() \
-                        and _RELAY_SENTINEL not in attempts:
-                    attempts.append(_RELAY_SENTINEL)
+            if kind == "proxy" and not direct_first:
+                attempts = attempts[:attempt] + [
+                    a for a in attempts[attempt:] if a[0] != "proxy"]
         elif err is not None:
             last_err = "Fetch error: %s" % err
-        elif resp.status_code in (403, 429, 503) or resp.status_code >= 500:
+        elif resp.status_code in (403, 429):
             last_err = "HTTP %s from SAFER" % resp.status_code
-            _maybe_load_proxies()
+            _cooldown_trip(_egress_key(kind, value))
+            extend()
             if attempt < len(attempts):
-                # 403 = this IP is blocked: rotate at once, no backoff.
-                wait = 0 if resp.status_code == 403 else \
-                    BACKOFF[min(attempt - 1, len(BACKOFF) - 1)]
+                continue
+            _log.warning("SAFER name search failed for %r: %s",
+                         name, last_err)
+            return [], last_err
+        elif resp.status_code == 503 or resp.status_code >= 500:
+            last_err = "HTTP %s from SAFER" % resp.status_code
+            extend()
+            if attempt < len(attempts):
+                wait = BACKOFF[min(attempt - 1, len(BACKOFF) - 1)]
                 remaining = SAFER_TOTAL_BUDGET - (time.time() - started)
                 if remaining <= 0:
                     break
                 time.sleep(min(wait, remaining))
                 continue
-            _log.warning("SAFER name search failed for %r: %s", name, last_err)
+            _log.warning("SAFER name search failed for %r: %s",
+                         name, last_err)
             return [], last_err
         else:
             try:
@@ -1094,8 +1278,9 @@ def search_by_name(name, limit=50, direct_first=False):
             except requests.RequestException as exc:
                 last_err = "Fetch error: %s" % exc
             else:
+                _cooldown_reset(_egress_key(kind, value))
                 return parse_name_matches(resp.text, limit), None
-        _maybe_load_proxies()
+        extend()
     _log.warning("SAFER name search failed for %r: %s",
                  name, last_err or "Fetch error")
     return [], last_err or "Fetch error"

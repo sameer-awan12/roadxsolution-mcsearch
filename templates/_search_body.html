@@ -17,7 +17,7 @@
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
     <input type="hidden" name="mode" value="bulk">
     <label>Paste MC or DOT numbers — one per line (up to 50 per search)</label>
-    <textarea name="bulk" rows="8" placeholder="000000&#10;000000&#10;MC-000000" required>{{ bulk }}</textarea>
+    <textarea name="bulk" rows="8" placeholder="One MC or DOT number per line&#10;e.g. MC-1234567&#10;or a USDOT number" required>{{ bulk }}</textarea>
     <div class="mt-12"><button class="btn" type="submit">Check all</button></div>
   </form>
   <p class="muted">Each line is checked live against FMCSA SAFER — MC and DOT numbers both work, and a number that is both shows both records.</p>
@@ -120,10 +120,17 @@
           <div class="expected-note">Estimate only — FMCSA does not record truck type, so this is not confirmed. Ask the carrier before you book.</div>
         </div>
       </div>
+      <p class="copy-all-row"><button class="btn copy-all-btn" type="button"
+        data-name="{{ rec.legal_name }}" data-dba="{{ rec.dba_name or '' }}"
+        data-owner="{{ rec.owner_officer or '' }}"
+        data-mc="{{ rec.mc_number }}" data-dot="{{ rec.usdot_number }}"
+        data-phone="{{ rec.phone or '' }}"
+        data-expected="{{ rec.expected_trucks | join(', ') }}"
+        data-address="{{ rec.address_line1 or '' }}{% if rec.city %}, {{ rec.city }}, {{ rec.state }}{% endif %}">Copy all details</button></p>
       {% if rec.inspections is not none %}
       <div class="insp-box">
         <div class="insp-head">
-          <span class="insp-title">Vehicles in Inspections</span>
+          <span class="insp-title">Vehicles seen in roadside inspections</span>
           <span class="pill grey">{{ rec.inspections.total }} INSP.</span>
         </div>
         {% if rec.inspections.total == 0 %}

@@ -14,6 +14,12 @@ function applyTheme(t) {
     var label = b.querySelector('.theme-toggle-label');
     if (icon) icon.textContent = t === 'dark' ? '☀' : '☾';
     if (label) label.textContent = t === 'dark' ? 'Light' : 'Dark';
+    var hint = t === 'dark'
+      ? 'Dark theme is on — switch to light theme'
+      : 'Light theme is on — switch to dark theme';
+    b.title = hint;
+    b.setAttribute('aria-label', hint);
+    b.setAttribute('aria-pressed', t === 'dark' ? 'true' : 'false');
   });
 }
 function toggleTheme() { applyTheme(currentTheme() === 'dark' ? 'light' : 'dark'); }

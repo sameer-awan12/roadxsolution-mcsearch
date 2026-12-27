@@ -86,17 +86,45 @@ account), `SESSION_COOKIE_SECURE` (`1` by default; set to `0` only for
 plain-HTTP local testing), `ROAD_SOCRATA_APP_TOKEN` (free Socrata token —
 raises the owner-name lookup limit).
 
-Scan speed (like the original site, which uses proxies): checks run in
-parallel (default 10 workers — `ROAD_SCAN_WORKERS` to tune) and SAFER
-requests rotate through proxies. Proxies: set `ROAD_PROXIES` to a
-comma-separated list of `http://host:port` proxies (your own or a paid
-service); otherwise the app tries a free public proxy list
-(`ROAD_PROXY_LIST_URL` to override it) and falls back to direct fetching
-when no proxy works — a dead proxy list can never stall a scan.
-`ROAD_NO_PROXY=1` disables proxies entirely. Measured locally:
-~205 checks/min with 10 workers direct (was ~60/min sequential).
-Note: stopping a scan mid-chunk and resuming can skip a few MCs (under
-10); scans are otherwise exact.
+Scan speed: checks run in a sliding window (default 10 workers —
+`ROAD_SCAN_WORKERS` to tune; a finished check is replaced immediately)
+over pooled connections. SAFER rate-limits/blocks a single egress IP
+after a burst (~500 fast checks), so egress order matters: scans try
+proxies (`ROAD_PROXIES`, comma-separated `http://host:port`, your own
+or a paid service; `ROAD_NO_PROXY=1` disables) -> direct -> relays.
+A 403/429 cools that one IP down (exponential, capped;
+`ROAD_SAFER_COOLDOWN_BASE`/`_MAX` to tune) and the fetch rotates to
+the next IP; when every IP is cooling, the scan pauses and retries
+those MCs after the cooldown instead of recording them as Errors
+(`ROAD_SCAN_MAX_ATTEMPTS`, default 5, before a final Error). Stopping
+and resuming never skips an MC (`current_mc` is a contiguous
+watermark; a few finished MCs may be re-checked).
+
+### Multiple SAFER relays (extra IPs, free)
+
+Each relay is the tiny forwarder in `cloudflare-worker.js` running on
+a different egress IP. Set one relay with `ROAD_SAFER_RELAY_URL`, or
+several with `ROAD_SAFER_RELAY_URLS` (comma-separated base URLs, no
+trailing slashes; both vars may be set, duplicates are ignored):
+
+```bash
+ROAD_SAFER_RELAY_URLS=https://relay1.example.workers.dev,https://relay2.example.workers.dev
+```
+
+Relays are tried round-robin so load does not pile onto one IP, and a
+relay SAFER blocks is cooled down while the others keep working.
+IMPORTANT: each relay must run on a different service/account —
+several relays on the same account/egress still share one IP and get
+blocked together. Proxies (`ROAD_PROXIES`) also add IPs but are paid.
+
+Relay secret (stops anyone who learns a relay URL from burning its
+free quota), in this order so no step breaks the site: (a) deploy the
+new app code and Worker file with no secret anywhere; (b) set
+`ROAD_RELAY_SECRET` (long random value) in the Render dashboard and
+redeploy — the app sends it as `X-Roadx-Relay-Secret`, Workers without
+a secret ignore it; (c) set the same value as a `ROAD_RELAY_SECRET`
+secret on every relay Worker — from then on missing/wrong headers
+get 403. See the header comment in `cloudflare-worker.js`.
 
 ## Deploy on Render (free tier)
 
