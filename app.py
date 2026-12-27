@@ -1772,39 +1772,6 @@ def _write_scan_result(user_id, scan_db_id, scan_id, rec,
                 conn.close()
 
 
-def _count_scan_write_error(user_id, scan_db_id, scan_id, rec,
-                            current_mc=None):
-    """Best-effort fallback when _write_scan_result itself fails: count
-    that MC as an error so the scan keeps going and the user sees it.
-    Never raises. A failure here must not kill the scan either."""
-    mc = str(rec.get("mc_number") or "")
-    try:
-        mc_int = int(mc)
-    except (TypeError, ValueError):
-        mc_int = 0
-    try:
-        with _DB_WRITE_LOCK:
-            conn = store.connect()
-            try:
-                conn.execute(
-                    "INSERT INTO error_mcs (user_id, scan_id, source,"
-                    " mc_number, error, checked_at) VALUES (?,?,?,?,?,?)",
-                    (user_id, scan_id, "scan", mc,
-                     "Could not save this check. Please retry this MC.",
-                     now_str()))
-                conn.execute(
-                    "UPDATE scans SET current_mc=MAX(COALESCE(current_mc,0),?),"
-                    " checked=checked+1, errors=errors+1 WHERE id=?",
-                    (mc_int if current_mc is None else current_mc,
-                     scan_db_id))
-                conn.commit()
-            finally:
-                conn.close()
-    except Exception:
-        app.logger.exception("Scan %s: could not record write error for MC %s",
-                             scan_id, mc)
-
-
 # --- scan retry queue ------------------------------------------------------
 # A failed check during a scan is transient. Above all SAFER
 # rate-limiting or blocking the egress IP after a burst of checks.
@@ -1922,23 +1889,6 @@ def _pending_upsert(user_id, scan_id, source, kind, identifier,
                              identifier)
 
 
-def _pending_delete(user_id, source, kind, identifier):
-    try:
-        with _DB_WRITE_LOCK:
-            conn = store.connect()
-            try:
-                conn.execute(
-                    "DELETE FROM pending_checks WHERE user_id=?"
-                    " AND source=? AND kind=? AND identifier=?",
-                    (user_id, source, kind, str(identifier)))
-                conn.commit()
-            finally:
-                conn.close()
-    except Exception:
-        app.logger.exception("Could not clear pending check %s",
-                             identifier)
-
-
 def _census_cache_ttl():
     """Seconds a Census row may be reused (default 6 hours). Census
     changes slowly, and a repeat scan should not ask Socrata for
@@ -2044,7 +1994,6 @@ def _persist_scan_stats(scan_db_id, stats, conn=None):
                     conn.close()
     except Exception:
         app.logger.exception("Could not store scan stats")
-
 
 
 def _recompute_scan_counters(conn, scan):
@@ -2586,7 +2535,6 @@ def run_scan(user_id, scan_db_id, scan_id, start_mc, end_mc, cargo_types,
             user_id, exclude_scan_id=scan_id if stop.is_set() else None)
 
 
-
 def _write_motus_result(user_id, run_db_id, kind, usdot, rec,
                         conn=None, commit=True):
     """Persist one finished Motus/Register check (same pattern as scans).
@@ -2799,7 +2747,6 @@ def run_motus(user_id, run_db_id, kind, usdots, cargo_types):
             user_id,
             exclude_scan_id=("motus-%s" % run_db_id)
             if stop.is_set() else None)
-
 
 
 # --- automatic recheck of waiting checks -----------------------------------
@@ -3048,7 +2995,6 @@ def _start_auto_recheck(user_id, exclude_scan_id=None):
                                   "exclude": exclude_scan_id}
         t.start()
     return True
-
 
 
 # ---------------------------------------------------------------- auth pages
@@ -5630,7 +5576,6 @@ def retry_error(eid):
     flash("MC-%s is being checked again now. It will leave this "
           "list as soon as SAFER answers." % label)
     return redirect(url_for("errors_page"))
-
 
 
 def _daily_chart_svg(daily):

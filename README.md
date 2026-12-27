@@ -18,13 +18,13 @@ Branded **RoadxSolution-mcsearch** everywhere. Not "Truck Services Solutions"
   startup (see "Security" below). Sessions via Flask session cookie
   (HttpOnly, Secure, SameSite=Lax); changing a password signs out every
   other session, and logging out signs out every device.
-- **Forgot password**. User requests a reset; the admin sees the one-time
-  code in **Admin → Password Reset Requests** and relays it; the user sets a
-  new password with it. The admin can also set any user's password directly.
+- **Forgot password**. User requests a reset and gets a one-time code.
+  Codes are stored hashed, so nobody can read a live code back. The admin
+  can also set any user's password directly.
 - **Admin page** (admin only). All signed-up users (signup date, last
   login, login count), login-activity feed, password reset requests.
 - **Dashboard**. MC-range scan (Start/End MC), Start/Stop, live progress
-  (checked, qualified, errors, elapsed, time left, speed, status), live log
+  (checked, qualified, retrying, elapsed, time left, speed, status), live log
   (latest 25), Download CSV, cargo-type guide, pickup-line card. The scan
   runs as a server-side background thread, so it keeps going across page
   loads.
@@ -32,9 +32,9 @@ Branded **RoadxSolution-mcsearch** everywhere. Not "Truck Services Solutions"
   parsed (legal name, DBA, entity type, authority status, cargo carried,
   address, city, state, phone, power units). Classified as:
   `Qualified` / `Not Found` / `Skipped: Not authorized` /
-  `Skipped: Record inactive` / `Skipped: Cargo mismatch` / `Error`.
-  Polite to SAFER: sequential fetches with a short delay, 20 s timeouts,
-  backoff on HTTP 429/503/5xx.
+  `Skipped: Record inactive` / `Skipped: Cargo mismatch`. A failed check
+  is never a final Error. It waits in the retry queue and is checked
+  again until SAFER answers or the user stops the scan.
 - **Qualified Carriers**. Search, state filter, cargo filter, **commodity
   filter**, sort, CSV export, star/save, call-status tracking
   (Call / Call Back / Do Not Call).
@@ -235,10 +235,8 @@ addressed; re-audit after any big change):
 
 Accepted risks (documented, not fixed. They are inherent to the design):
 
-- **Reset codes are stored in plaintext** (L3) because the admin must be
-  able to read and relay the code. They are single-use, expire in 1 hour,
-  and are invalidated after 5 failed guesses. The database is never in
-  the repo and is only reachable by the server.
+- **Reset codes are stored hashed**. They are single-use, expire in
+  1 hour, and are invalidated after 5 failed guesses.
 - **Rate limits are in process memory**. With 2 gunicorn workers an
   attacker gets twice the allowance, and limits reset on restart.
 - **Free-tier SQLite is ephemeral**. After a restart the admin is

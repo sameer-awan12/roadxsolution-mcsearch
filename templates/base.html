@@ -22,15 +22,15 @@
 {# Theme pre-paint: theme.js runs synchronously in <head> (no defer/async)
    so it still blocks parsing and sets data-theme before first paint.
    It reads the saved theme from data-saved-theme on <html> above. #}
-<script src="{{ url_for('static', filename='theme.js', v='20261230') }}"></script>
-<link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='20261230') }}">
+<script src="{{ url_for('static', filename='theme.js', v='20261231') }}"></script>
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='20261231') }}">
 </head>
 <body>
 {% if user %}
 <aside class="sidebar">
   <div class="brand">
-    <img class="brand-logo logo-light" src="{{ url_for('static', filename='roadx-logo-light.png', v='20261230') }}" alt="RoadxSolutions">
-    <img class="brand-logo logo-dark" src="{{ url_for('static', filename='roadx-logo-dark.png', v='20261230') }}" alt="" aria-hidden="true">
+    <img class="brand-logo logo-light" src="{{ url_for('static', filename='roadx-logo-light.png', v='20261231') }}" alt="RoadxSolutions">
+    <img class="brand-logo logo-dark" src="{{ url_for('static', filename='roadx-logo-dark.png', v='20261231') }}" alt="" aria-hidden="true">
     <div class="tag">MC Scanner &amp; Dispatch Tools</div>
   </div>
   <nav>
@@ -92,8 +92,8 @@
      search page had no header at all, only a floating toggle. #}
   <header class="public-header">
     <a class="public-brand" href="{{ url_for('carrier_search') }}">
-      <img class="public-logo logo-light" src="{{ url_for('static', filename='roadx-logo-light.png', v='20261230') }}" alt="">
-      <img class="public-logo logo-dark" src="{{ url_for('static', filename='roadx-logo-dark.png', v='20261230') }}" alt="" aria-hidden="true">
+      <img class="public-logo logo-light" src="{{ url_for('static', filename='roadx-logo-light.png', v='20261231') }}" alt="">
+      <img class="public-logo logo-dark" src="{{ url_for('static', filename='roadx-logo-dark.png', v='20261231') }}" alt="" aria-hidden="true">
       <span>RoadxSolutions</span>
     </a>
     <nav class="public-nav" aria-label="Main">
@@ -111,6 +111,6 @@
 {% endif %}
 {# Shared site JS: theme toggle, tap-to-copy, confirm forms, reload links.
    Loaded as an external file so the CSP needs no 'unsafe-inline'. #}
-<script src="{{ url_for('static', filename='app.js', v='20261230') }}"></script>
+<script src="{{ url_for('static', filename='app.js', v='20261231') }}"></script>
 </body>
 </html>

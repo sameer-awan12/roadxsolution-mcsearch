@@ -129,12 +129,6 @@ def _safer_relay_urls():
     return urls
 
 
-def _safer_relay_url():
-    """First configured relay URL, or '' (back-compat single-relay API)."""
-    urls = _safer_relay_urls()
-    return urls[0] if urls else ""
-
-
 # Round-robin cursor so consecutive fetches start from different relays
 # and load does not pile onto the first relay's IP.
 _RELAY_ROTATION = {"idx": 0, "lock": threading.Lock()}
@@ -1228,11 +1222,6 @@ def _census_trip_cooldown():
         _CENSUS_COOLDOWN["until"] = time.monotonic() + max(0.0, secs)
 
 
-def clear_census_cooldown():
-    with _CENSUS_COOLDOWN_LOCK:
-        _CENSUS_COOLDOWN["until"] = 0.0
-
-
 def fetch_census_batch(mc_numbers):
     """One Socrata query for a batch of MCs.
 
@@ -1305,7 +1294,6 @@ def fetch_census_batch(mc_numbers):
                     and row["_docket_status"] == "A"):
                 out[mc] = row
     return out
-
 
 
 def fetch_census_by_dot(dot_numbers):
