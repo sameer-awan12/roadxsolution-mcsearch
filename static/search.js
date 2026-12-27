@@ -86,3 +86,14 @@ document.querySelectorAll('.download-bulk-csv').forEach(function (btn) {
 document.querySelectorAll('.download-bulk-json').forEach(function (btn) {
   btn.addEventListener('click', downloadBulkJson);
 });
+
+/* A fresh result opens at the top of the result, so the carrier
+   details are the first thing on screen with no manual scrolling. */
+(function () {
+  var result = document.getElementById('result-top');
+  if (result) {
+    window.requestAnimationFrame(function () {
+      result.scrollIntoView({block: 'start'});
+    });
+  }
+})();

@@ -12,7 +12,7 @@
 <meta property="og:title" content="RoadxSolutions MC Search">
 <meta property="og:description" content="Search and verify US carriers by MC, USDOT, phone or company name. Check authority and cargo with live FMCSA data.">
 <meta property="og:url" content="{{ request.base_url }}">
-<meta property="og:image" content="{{ url_for('static', filename='og-preview.png', v='20261234', _external=True) }}">
+<meta property="og:image" content="{{ url_for('static', filename='og-preview.png', v='20261235', _external=True) }}">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:type" content="image/png">
@@ -20,22 +20,22 @@
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="RoadxSolutions MC Search">
 <meta name="twitter:description" content="Search and verify US carriers by MC, USDOT, phone or company name. Check authority and cargo with live FMCSA data.">
-<meta name="twitter:image" content="{{ url_for('static', filename='og-preview.png', v='20261234', _external=True) }}">
-<link rel="icon" type="image/png" sizes="180x180" href="{{ url_for('static', filename='favicon.png', v='20261234') }}">
-<link rel="apple-touch-icon" href="{{ url_for('static', filename='favicon.png', v='20261234') }}">
+<meta name="twitter:image" content="{{ url_for('static', filename='og-preview.png', v='20261235', _external=True) }}">
+<link rel="icon" type="image/png" sizes="180x180" href="{{ url_for('static', filename='favicon.png', v='20261235') }}">
+<link rel="apple-touch-icon" href="{{ url_for('static', filename='favicon.png', v='20261235') }}">
 <title>RoadxSolutions | {% block title %}Dashboard{% endblock %}</title>
 {# Theme pre-paint: theme.js runs synchronously in <head> (no defer/async)
    so it still blocks parsing and sets data-theme before first paint.
    It reads the saved theme from data-saved-theme on <html> above. #}
-<script src="{{ url_for('static', filename='theme.js', v='20261234') }}"></script>
-<link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='20261234') }}">
+<script src="{{ url_for('static', filename='theme.js', v='20261235') }}"></script>
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='20261235') }}">
 </head>
 <body>
 {% if user %}
 <aside class="sidebar">
   <div class="brand">
-    <img class="brand-logo logo-light" src="{{ url_for('static', filename='roadx-logo-light.png', v='20261234') }}" alt="RoadxSolutions">
-    <img class="brand-logo logo-dark" src="{{ url_for('static', filename='roadx-logo-dark.png', v='20261234') }}" alt="" aria-hidden="true">
+    <img class="brand-logo logo-light" src="{{ url_for('static', filename='roadx-logo-light.png', v='20261235') }}" alt="RoadxSolutions">
+    <img class="brand-logo logo-dark" src="{{ url_for('static', filename='roadx-logo-dark.png', v='20261235') }}" alt="" aria-hidden="true">
     <div class="tag">MC Scanner &amp; Dispatch Tools</div>
   </div>
   <nav>
@@ -97,8 +97,8 @@
      search page had no header at all, only a floating toggle. #}
   <header class="public-header">
     <a class="public-brand" href="{{ url_for('carrier_search') }}">
-      <img class="public-logo logo-light" src="{{ url_for('static', filename='roadx-logo-light.png', v='20261234') }}" alt="">
-      <img class="public-logo logo-dark" src="{{ url_for('static', filename='roadx-logo-dark.png', v='20261234') }}" alt="" aria-hidden="true">
+      <img class="public-logo logo-light" src="{{ url_for('static', filename='roadx-logo-light.png', v='20261235') }}" alt="">
+      <img class="public-logo logo-dark" src="{{ url_for('static', filename='roadx-logo-dark.png', v='20261235') }}" alt="" aria-hidden="true">
       <span>RoadxSolutions</span>
     </a>
     <nav class="public-nav" aria-label="Main">
@@ -129,6 +129,6 @@
 {% endif %}
 {# Shared site JS: theme toggle, tap-to-copy, confirm forms, reload links.
    Loaded as an external file so the CSP needs no 'unsafe-inline'. #}
-<script src="{{ url_for('static', filename='app.js', v='20261234') }}"></script>
+<script src="{{ url_for('static', filename='app.js', v='20261235') }}"></script>
 </body>
 </html>
