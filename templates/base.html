@@ -4,33 +4,38 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="csrf-token" content="{{ csrf_token() }}">
-<meta name="description" content="Search and verify US carriers by MC, USDOT, phone or company name. Check authority, cargo and expected truck type with live FMCSA data.">
+<meta name="description" content="Search and verify US carriers by MC, USDOT, phone or company name. Check authority and cargo with live FMCSA data.">
 <link rel="canonical" href="{{ request.base_url }}">
 {% if request.endpoint != 'carrier_search' %}<meta name="robots" content="noindex, nofollow">
 {% endif %}<meta property="og:type" content="website">
-<meta property="og:site_name" content="RoadxSolutions">
-<meta property="og:title" content="RoadxSolutions. MC Scanner &amp; Dispatch Tools">
-<meta property="og:description" content="Search and verify US carriers by MC, USDOT, phone or company name. Check authority, cargo and expected truck type with live FMCSA data.">
-<meta property="og:url" content="{{ request.url }}">
-<meta property="og:image" content="{{ url_for('static', filename='roadx-logo.jpg', _external=True) }}">
+<meta property="og:site_name" content="RoadxSolutions MC Search">
+<meta property="og:title" content="RoadxSolutions MC Search">
+<meta property="og:description" content="Search and verify US carriers by MC, USDOT, phone or company name. Check authority and cargo with live FMCSA data.">
+<meta property="og:url" content="{{ request.base_url }}">
+<meta property="og:image" content="{{ url_for('static', filename='og-preview.png', v='20261233', _external=True) }}">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:alt" content="RoadxSolutions MC Search. Search and verify US carriers by MC, USDOT, phone or company name.">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="RoadxSolutions. MC Scanner &amp; Dispatch Tools">
-<meta name="twitter:description" content="Search and verify US carriers by MC, USDOT, phone or company name. Check authority, cargo and expected truck type with live FMCSA data.">
-<meta name="twitter:image" content="{{ url_for('static', filename='roadx-logo.jpg', _external=True) }}">
-<link rel="icon" type="image/jpeg" href="{{ url_for('static', filename='roadx-logo.jpg') }}">
+<meta name="twitter:title" content="RoadxSolutions MC Search">
+<meta name="twitter:description" content="Search and verify US carriers by MC, USDOT, phone or company name. Check authority and cargo with live FMCSA data.">
+<meta name="twitter:image" content="{{ url_for('static', filename='og-preview.png', v='20261233', _external=True) }}">
+<link rel="icon" type="image/png" sizes="180x180" href="{{ url_for('static', filename='favicon.png', v='20261233') }}">
+<link rel="apple-touch-icon" href="{{ url_for('static', filename='favicon.png', v='20261233') }}">
 <title>RoadxSolutions | {% block title %}Dashboard{% endblock %}</title>
 {# Theme pre-paint: theme.js runs synchronously in <head> (no defer/async)
    so it still blocks parsing and sets data-theme before first paint.
    It reads the saved theme from data-saved-theme on <html> above. #}
-<script src="{{ url_for('static', filename='theme.js', v='20261231') }}"></script>
-<link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='20261231') }}">
+<script src="{{ url_for('static', filename='theme.js', v='20261233') }}"></script>
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='20261233') }}">
 </head>
 <body>
 {% if user %}
 <aside class="sidebar">
   <div class="brand">
-    <img class="brand-logo logo-light" src="{{ url_for('static', filename='roadx-logo-light.png', v='20261231') }}" alt="RoadxSolutions">
-    <img class="brand-logo logo-dark" src="{{ url_for('static', filename='roadx-logo-dark.png', v='20261231') }}" alt="" aria-hidden="true">
+    <img class="brand-logo logo-light" src="{{ url_for('static', filename='roadx-logo-light.png', v='20261233') }}" alt="RoadxSolutions">
+    <img class="brand-logo logo-dark" src="{{ url_for('static', filename='roadx-logo-dark.png', v='20261233') }}" alt="" aria-hidden="true">
     <div class="tag">MC Scanner &amp; Dispatch Tools</div>
   </div>
   <nav>
@@ -92,14 +97,27 @@
      search page had no header at all, only a floating toggle. #}
   <header class="public-header">
     <a class="public-brand" href="{{ url_for('carrier_search') }}">
-      <img class="public-logo logo-light" src="{{ url_for('static', filename='roadx-logo-light.png', v='20261231') }}" alt="">
-      <img class="public-logo logo-dark" src="{{ url_for('static', filename='roadx-logo-dark.png', v='20261231') }}" alt="" aria-hidden="true">
+      <img class="public-logo logo-light" src="{{ url_for('static', filename='roadx-logo-light.png', v='20261233') }}" alt="">
+      <img class="public-logo logo-dark" src="{{ url_for('static', filename='roadx-logo-dark.png', v='20261233') }}" alt="" aria-hidden="true">
       <span>RoadxSolutions</span>
     </a>
     <nav class="public-nav" aria-label="Main">
-      <a href="{{ url_for('carrier_search') }}" class="{% if request.endpoint=='carrier_search' %}active{% endif %}">Carrier Search</a>
+      {# Never repeat the page that is already open. The brand logo is
+         the Carrier Search home link, the login page only offers the
+         other tab, and other public pages offer both ways in. #}
+      {% if request.endpoint != 'carrier_search' %}
+      <a href="{{ url_for('carrier_search') }}">Carrier Search</a>
+      {% endif %}
+      {% if request.endpoint == 'login' %}
+        {% if request.args.get('tab') == 'signup' %}
+        <a id="header-auth-link" href="{{ url_for('login') }}">Log In</a>
+        {% else %}
+        <a id="header-auth-link" href="{{ url_for('login', tab='signup') }}">Sign Up</a>
+        {% endif %}
+      {% else %}
       <a href="{{ url_for('login') }}">Log In</a>
       <a href="{{ url_for('login', tab='signup') }}">Sign Up</a>
+      {% endif %}
     </nav>
     <button class="theme-toggle" type="button" title="Switch dark / light theme"><span class="theme-toggle-icon">☾</span> <span class="theme-toggle-label">Dark</span></button>
   </header>
@@ -111,6 +129,6 @@
 {% endif %}
 {# Shared site JS: theme toggle, tap-to-copy, confirm forms, reload links.
    Loaded as an external file so the CSP needs no 'unsafe-inline'. #}
-<script src="{{ url_for('static', filename='app.js', v='20261231') }}"></script>
+<script src="{{ url_for('static', filename='app.js', v='20261233') }}"></script>
 </body>
 </html>

@@ -6,15 +6,15 @@
   <p>Check a whole range of MC numbers at once. We look up each one live on FMCSA SAFER and keep only the good carriers.</p>
   {% if user.plan == 'Demo' %}
     {% if demo_expired %}
-      <p class="alert">Your 7-day demo has ended. $5/month to continue. Contact the owner (WhatsApp {% include "_whatsapp_icon.html" %}<a class="phone-nowrap" href="https://wa.me/923394126983" target="_blank" rel="noopener">+92 339 4126983</a>, email zackalbert.dispatch@gmail.com).</p>
+      <p class="alert">Your 7-day demo has ended. $5/month to continue. Contact the owner. {% include "_contact_icons.html" %}</p>
     {% else %}
-      <p class="notice">Demo trial: {{ demo_days_left }} day{{ 's' if demo_days_left != 1 else '' }} left. $0 7-day trial, full access. When the trial ends your account will be closed. $5/month to continue. Contact the owner: {% include "_whatsapp_icon.html" %}<a class="phone-nowrap" href="https://wa.me/923394126983" target="_blank" rel="noopener">+92 339 4126983</a> · zackalbert.dispatch@gmail.com.</p>
+      <p class="notice">Demo trial: {{ demo_days_left }} day{{ 's' if demo_days_left != 1 else '' }} left. $0 7-day trial, full access. When the trial ends your account will be closed. $5/month to continue. Contact the owner. {% include "_contact_icons.html" %}</p>
     {% endif %}
   {% elif access_end_date and not user.is_admin %}
     {% if demo_expired %}
-      <p class="alert">Your access has ended. $5/month to continue. Contact the owner (WhatsApp {% include "_whatsapp_icon.html" %}<a class="phone-nowrap" href="https://wa.me/923394126983" target="_blank" rel="noopener">+92 339 4126983</a>, email zackalbert.dispatch@gmail.com).</p>
+      <p class="alert">Your access has ended. $5/month to continue. Contact the owner. {% include "_contact_icons.html" %}</p>
     {% else %}
-      <p class="notice">Your access ends on {{ access_end_date }}. {{ demo_days_left }} day{{ 's' if demo_days_left != 1 else '' }} left. When your access ends your account will be closed. $5/month to continue. Contact the owner to extend or change your plan: {% include "_whatsapp_icon.html" %}<a class="phone-nowrap" href="https://wa.me/923394126983" target="_blank" rel="noopener">+92 339 4126983</a> · zackalbert.dispatch@gmail.com.</p>
+      <p class="notice">Your access ends on {{ access_end_date }}. {{ demo_days_left }} day{{ 's' if demo_days_left != 1 else '' }} left. When your access ends your account will be closed. $5/month to continue. Contact the owner to extend or change your plan. {% include "_contact_icons.html" %}</p>
     {% endif %}
   {% endif %}
   <p class="next">What to do: type a Start MC and an End MC below, then press Start Scanning.</p>
@@ -91,7 +91,7 @@
   <a class="btn secondary small" href="{{ url_for('dashboard', pickup=pickup_next) }}">Get Another Line</a>
   <a class="btn secondary small" href="{{ url_for('pickup_lines') }}">All Pickup Lines</a>
 </div>
-<script src="{{ url_for('static', filename='pickup_line.js', v='20261231') }}"></script>
+<script src="{{ url_for('static', filename='pickup_line.js', v='20261233') }}"></script>
 
-<script src="{{ url_for('static', filename='dashboard.js', v='20261231') }}"></script>
+<script src="{{ url_for('static', filename='dashboard.js', v='20261233') }}"></script>
 {% endblock %}

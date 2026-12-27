@@ -10,6 +10,17 @@ function showTab(which) {
   var tabSignup = document.getElementById('tab-signup');
   if (tabLogin) tabLogin.className = which === 'login' ? 'active' : '';
   if (tabSignup) tabSignup.className = which === 'signup' ? 'active' : '';
+  /* Header offers only the other way in, never the open tab. */
+  var headerLink = document.getElementById('header-auth-link');
+  if (headerLink) {
+    if (which === 'signup') {
+      headerLink.textContent = 'Log In';
+      headerLink.href = '/login';
+    } else {
+      headerLink.textContent = 'Sign Up';
+      headerLink.href = '/login?tab=signup';
+    }
+  }
   var heading = document.getElementById('auth-heading');
   var subheading = document.getElementById('auth-subheading');
   if (heading) {
@@ -19,8 +30,8 @@ function showTab(which) {
   }
   if (subheading) {
     subheading.textContent = which === 'signup'
-      ? 'Sign up to scan MC numbers and see your carriers. Already have an account? Press Log In above.'
-      : 'Log in to scan MC numbers and see your carriers. New here? Press Sign Up below.';
+      ? 'Sign up to scan MC numbers and see your carriers. Already have an account? Use the Log In tab.'
+      : 'Log in to scan MC numbers and see your carriers. New here? Use the Sign Up tab.';
   }
 }
 document.querySelectorAll('[data-tab]').forEach(function (btn) {

@@ -1,10 +1,13 @@
-<div class="search-hero"><h1>Find a Carrier</h1>
+<div class="search-hero">
+<div class="search-hero-text"><h1>Find a Carrier</h1>
 <p>Search any US carrier by MC, USDOT, phone or company name. Live from FMCSA SAFER. Free and no login needed.</p>
 <div class="steps">
   <div class="step"><b class="num">1</b> Type an MC, DOT, phone or company name</div>
   <div class="step"><b class="num">2</b> Press Search</div>
   <div class="step"><b class="num">3</b> Tap a detail to copy it</div>
 </div></div>
+<img class="search-hero-img" src="{{ url_for('static', filename='hero-truck.svg', v='20261233') }}" alt="RoadxSolutions truck on the highway" width="800" height="520">
+</div>
 
 <div class="tabrow">
   <a class="btn {% if mode=='single' %}{% else %}secondary{% endif %}" href="{{ url_for('carrier_search', mode='single') }}">Single Search</a>
@@ -243,4 +246,4 @@
   {% endif %}
 {% endif %}
 
-<script src="{{ url_for('static', filename='search.js', v='20261231') }}"></script>
+<script src="{{ url_for('static', filename='search.js', v='20261233') }}"></script>

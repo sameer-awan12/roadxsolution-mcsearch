@@ -197,26 +197,21 @@ def now_time():
 # local time, same as now_str().
 DEMO_TRIAL_DAYS = 7
 DEMO_EXPIRED_MESSAGE = ("Your 7-day demo has ended. $5/month to continue. "
-                        "Contact the owner (WhatsApp +92 339 4126983, email "
-                        "zackalbert.dispatch@gmail.com).")
+                        "Contact the owner on WhatsApp or by email using the icons below.")
 DEMO_CLOSED_MESSAGE = ("Your 7-day demo has ended and your account has been "
                        "closed. Contact the owner for $5/month access. "
-                       "WhatsApp +92 339 4126983, email "
-                       "zackalbert.dispatch@gmail.com.")
+                       "Please contact the owner on WhatsApp or by email using the icons below.")
 DEMO_BLOCKED_MESSAGE = ("Your demo has ended. $5/month to continue. "
-                        "Contact the owner (WhatsApp +92 339 4126983, email "
-                        "zackalbert.dispatch@gmail.com).")
+                        "Contact the owner on WhatsApp or by email using the icons below.")
 # Same $5/month billing + owner contact, for a time-limited plan that is
 # not the Demo trial (1 month / 6 months / 1 year / custom): the wording
 # says "your access" instead of "your 7-day demo", because the demo
 # wording would be wrong for those users.
 ACCESS_EXPIRED_MESSAGE = ("Your access has ended. $5/month to continue. "
-                          "Contact the owner (WhatsApp +92 339 4126983, "
-                          "email zackalbert.dispatch@gmail.com).")
+                          "Contact the owner on WhatsApp or by email using the icons below.")
 ACCESS_CLOSED_MESSAGE = ("Your access has ended and your account has been "
                          "closed. Contact the owner for $5/month access. "
-                         "WhatsApp +92 339 4126983, email "
-                         "zackalbert.dispatch@gmail.com.")
+                         "Please contact the owner on WhatsApp or by email using the icons below.")
 # Owner-set access durations (Admin page popup): choice -> days from the
 # moment the owner picks it. A month is 30 days, so custom 1.5 months
 # is 45 days. Custom durations are capped at 120 months in the route.
@@ -229,8 +224,7 @@ ACCESS_PLAN_LABELS = {"demo": "Demo", "1month": "1 month",
 # Separate from the closed-Demo blocklist above. Different message,
 # different list, and a blocked user keeps their data and plan.
 BLOCKED_MESSAGE = ("Your access has been blocked by the owner. Contact "
-                   "the owner (WhatsApp +92 339 4126983, email "
-                   "zackalbert.dispatch@gmail.com).")
+                   "the owner on WhatsApp or by email using the icons below.")
 DEMO_SCAN_LIMIT = 10000
 DEMO_SCAN_LIMIT_MESSAGE = ("Demo allows at most 10,000 MC numbers per scan;"
                            " ask the owner for Lifetime for larger scans.")
@@ -730,13 +724,13 @@ OTP_NOT_CONFIGURED_MESSAGE = ("Email login is not set up yet. Ask the site "
                               "owner to configure email sending, or sign in "
                               "with your password.")
 # Zack 2026-11-21 22:41: the 6-digit codes (signup verification AND
-# login OTP) are sent FROM zackalbert.dispatch@gmail.com. Never any
+# login OTP) are sent FROM roadxsolutions@gmail.com. Never any
 # other address. The sender is fixed here, not an env override: the
 # SMTP credentials for this Gmail arrive at deploy time, and Gmail
 # only delivers mail whose From matches the authenticated account.
 # SMTP_FROM is intentionally NOT read. A stray env value must never
 # change where the codes come from.
-CODE_SENDER_EMAIL = "zackalbert.dispatch@gmail.com"
+CODE_SENDER_EMAIL = "roadxsolutions@gmail.com"
 SIGNUP_VERIFY_NOT_CONFIGURED_MESSAGE = ("Email verification is not set up "
     "yet. Ask the site owner to configure email sending, or try again "
     "later.")
