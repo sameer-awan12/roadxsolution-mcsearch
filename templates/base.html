@@ -20,8 +20,8 @@
 {# Theme pre-paint: theme.js runs synchronously in <head> (no defer/async)
    so it still blocks parsing and sets data-theme before first paint.
    It reads the saved theme from data-saved-theme on <html> above. #}
-<script src="{{ url_for('static', filename='theme.js') }}"></script>
-<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+<script src="{{ url_for('static', filename='theme.js', v='20261227') }}"></script>
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='20261227') }}">
 </head>
 <body>
 {% if user %}
@@ -109,6 +109,6 @@
 {% endif %}
 {# Shared site JS: theme toggle, tap-to-copy, confirm forms, reload links.
    Loaded as an external file so the CSP needs no 'unsafe-inline'. #}
-<script src="{{ url_for('static', filename='app.js') }}"></script>
+<script src="{{ url_for('static', filename='app.js', v='20261227') }}"></script>
 </body>
 </html>
