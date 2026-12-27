@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 520" role="img" aria-label="RoadxSolutions truck on the highway">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0a1f3c"/>
+      <stop offset="0.62" stop-color="#123a6b"/>
+      <stop offset="1" stop-color="#1d4e89"/>
+    </linearGradient>
+    <linearGradient id="trailer" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#dbe5f1"/>
+    </linearGradient>
+    <linearGradient id="cab" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f04452"/>
+      <stop offset="1" stop-color="#a8141e"/>
+    </linearGradient>
+    <linearGradient id="road" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#26364d"/>
+      <stop offset="1" stop-color="#0b1526"/>
+    </linearGradient>
+  </defs>
+  <rect width="800" height="520" fill="url(#sky)"/>
+  <circle cx="668" cy="104" r="52" fill="#d21f2b" opacity="0.92"/>
+  <circle cx="668" cy="104" r="76" fill="none" stroke="#ffffff" stroke-opacity="0.16" stroke-width="3"/>
+  <g fill="#ffffff" opacity="0.55">
+    <circle cx="72" cy="70" r="3"/><circle cx="150" cy="44" r="2.4"/>
+    <circle cx="252" cy="82" r="2.6"/><circle cx="392" cy="48" r="2.2"/>
+    <circle cx="512" cy="76" r="3"/><circle cx="596" cy="40" r="2.2"/>
+    <circle cx="742" cy="196" r="2.6"/><circle cx="96" cy="150" r="2.2"/>
+  </g>
+  <path d="M0 330 L92 252 L168 306 L258 224 L352 302 L452 238 L548 308 L642 248 L800 326 L800 520 L0 520 Z" fill="#0d2748" opacity="0.82"/>
+  <g fill="#081a33" opacity="0.9">
+    <rect x="36" y="286" width="42" height="96"/><rect x="92" y="258" width="34" height="124"/>
+    <rect x="646" y="272" width="40" height="110"/><rect x="700" y="244" width="34" height="138"/>
+    <rect x="746" y="292" width="42" height="90"/>
+  </g>
+  <g fill="#ffd166" opacity="0.9">
+    <rect x="48" y="302" width="7" height="9"/><rect x="64" y="326" width="7" height="9"/>
+    <rect x="102" y="282" width="7" height="9"/><rect x="102" y="310" width="7" height="9"/>
+    <rect x="658" y="296" width="7" height="9"/><rect x="710" y="270" width="7" height="9"/>
+    <rect x="758" y="316" width="7" height="9"/>
+  </g>
+  <path d="M0 392 L800 372 L800 520 L0 520 Z" fill="url(#road)"/>
+  <path d="M0 392 L800 372 L800 384 L0 404 Z" fill="#d21f2b"/>
+  <g fill="#f8fafc">
+    <path d="M28 470 L150 464 L150 476 L28 484 Z"/>
+    <path d="M218 460 L352 455 L352 466 L218 472 Z"/>
+    <path d="M424 452 L566 448 L566 458 L424 463 Z"/>
+    <path d="M638 445 L782 442 L782 452 L638 456 Z"/>
+  </g>
+  <ellipse cx="408" cy="430" rx="318" ry="24" fill="#000000" opacity="0.34"/>
+  <g>
+    <rect x="104" y="196" width="392" height="164" rx="14" fill="url(#trailer)"/>
+    <rect x="104" y="322" width="392" height="14" fill="#d21f2b"/>
+    <rect x="104" y="196" width="392" height="18" rx="9" fill="#0a1f3c" opacity="0.08"/>
+    <text x="140" y="272" font-family="Arial, Helvetica, sans-serif" font-size="54" font-weight="800" fill="#0a1f3c">ROADX</text>
+    <text x="142" y="306" font-family="Arial, Helvetica, sans-serif" font-size="25" font-weight="700" letter-spacing="7" fill="#d21f2b">SOLUTIONS</text>
+    <path d="M496 360 L496 252 Q496 238 512 240 L566 248 Q584 251 596 268 L640 330 Q650 344 648 360 Z" fill="url(#cab)"/>
+    <path d="M520 262 L562 268 Q574 270 582 282 L606 316 L520 316 Z" fill="#bfe0f5"/>
+    <path d="M606 316 L632 352 L606 352 Z" fill="#8fc3e8"/>
+    <rect x="512" y="330" width="54" height="10" rx="5" fill="#ffffff" opacity="0.75"/>
+    <rect x="632" y="338" width="22" height="14" rx="4" fill="#ffd166"/>
+    <rect x="104" y="360" width="548" height="16" rx="6" fill="#101c2e"/>
+    <g>
+      <circle cx="190" cy="392" r="38" fill="#0b1220"/><circle cx="190" cy="392" r="19" fill="#94a3b8"/><circle cx="190" cy="392" r="8" fill="#e2e8f0"/>
+      <circle cx="292" cy="392" r="38" fill="#0b1220"/><circle cx="292" cy="392" r="19" fill="#94a3b8"/><circle cx="292" cy="392" r="8" fill="#e2e8f0"/>
+      <circle cx="560" cy="392" r="38" fill="#0b1220"/><circle cx="560" cy="392" r="19" fill="#94a3b8"/><circle cx="560" cy="392" r="8" fill="#e2e8f0"/>
+    </g>
+  </g>
+  <path d="M96 150 C240 96 420 176 560 118 C628 90 676 108 716 82" fill="none" stroke="#ffffff" stroke-opacity="0.65" stroke-width="4" stroke-linecap="round" stroke-dasharray="2 14"/>
+  <g>
+    <path d="M96 132 c-16 0-26 11-26 24 0 18 26 38 26 38 s26-20 26-38 c0-13-10-24-26-24z" fill="#d21f2b"/>
+    <circle cx="96" cy="157" r="9" fill="#ffffff"/>
+    <path d="M716 64 c-16 0-26 11-26 24 0 18 26 38 26 38 s26-20 26-38 c0-13-10-24-26-24z" fill="#ffffff"/>
+    <circle cx="716" cy="89" r="9" fill="#d21f2b"/>
+  </g>
+</svg>
