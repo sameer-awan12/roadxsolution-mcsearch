@@ -45,6 +45,62 @@ try:
     DELAY = max(0.0, float(os.environ.get("ROAD_SAFER_DELAY", DELAY)))
 except (TypeError, ValueError):
     pass
+
+# Adaptive delay (AIMD). While SAFER answers cleanly the pause after
+# each successful check shrinks a little at a time toward the floor.
+# A block, a server error or a stall pushes it straight back up.
+# This finds the fastest pace SAFER tolerates right now instead of
+# sitting at one fixed guess. ROAD_SAFER_ADAPTIVE_DELAY=0 turns it
+# off and the fixed ROAD_SAFER_DELAY is used exactly as before.
+_ADAPTIVE = {"delay": DELAY, "lock": threading.Lock(), "successes": 0}
+
+
+def _adaptive_bounds():
+    try:
+        floor = max(0.0, float(os.environ.get("ROAD_SAFER_DELAY_MIN", "0.02")))
+    except (TypeError, ValueError):
+        floor = 0.02
+    try:
+        cap = max(floor, float(os.environ.get("ROAD_SAFER_DELAY_MAX", "1.0")))
+    except (TypeError, ValueError):
+        cap = 1.0
+    return floor, cap
+
+
+def adaptive_delay():
+    """Current adaptive pause in seconds (the fixed DELAY when off)."""
+    if os.environ.get("ROAD_SAFER_ADAPTIVE_DELAY", "1").strip() == "0":
+        return DELAY
+    with _ADAPTIVE["lock"]:
+        return _ADAPTIVE["delay"]
+
+
+def _adaptive_success():
+    if os.environ.get("ROAD_SAFER_ADAPTIVE_DELAY", "1").strip() == "0":
+        return
+    floor, _cap = _adaptive_bounds()
+    with _ADAPTIVE["lock"]:
+        _ADAPTIVE["successes"] += 1
+        # Additive increase of pace: every clean answer shaves the
+        # pause by 2 percent, never below the floor.
+        _ADAPTIVE["delay"] = max(floor, _ADAPTIVE["delay"] * 0.98)
+
+
+def _adaptive_backoff():
+    if os.environ.get("ROAD_SAFER_ADAPTIVE_DELAY", "1").strip() == "0":
+        return
+    _floor, cap = _adaptive_bounds()
+    with _ADAPTIVE["lock"]:
+        _ADAPTIVE["successes"] = 0
+        # Multiplicative decrease of pace on any sign of trouble.
+        _ADAPTIVE["delay"] = min(cap, _ADAPTIVE["delay"] * 2 + 0.05)
+
+
+def reset_adaptive_delay():
+    """Back to the starting pace (tests / admin recovery)."""
+    with _ADAPTIVE["lock"]:
+        _ADAPTIVE["delay"] = DELAY
+        _ADAPTIVE["successes"] = 0
 MAX_RETRIES = 3
 BACKOFF = (5, 15, 30)  # seconds per retry on 429/503/5xx or network error
 
@@ -693,6 +749,38 @@ def _egress_request(kind, value, params):
                      proxies=req_proxies)
 
 
+def _hedge_after_seconds(direct_first):
+    """Seconds to wait on a slow SAFER attempt before asking a second
+    egress for the same MC (hedged request). 0 = hedging off.
+
+    Only scan/bulk fetches hedge, and only when a second egress
+    exists. Single searches already fail fast across egresses.
+    ROAD_SAFER_HEDGE=0 turns it off. ROAD_SAFER_HEDGE_AFTER sets the
+    wait (default 4 seconds). Risk: a hedged MC costs two SAFER
+    requests instead of one, so hedging adds load exactly when SAFER
+    is slow. The 4 second wait keeps that rare, and the per-egress
+    cooldown still stops any blocked IP being hammered."""
+    if direct_first:
+        return 0.0
+    if os.environ.get("ROAD_SAFER_HEDGE", "1").strip() == "0":
+        return 0.0
+    try:
+        return max(0.0, float(os.environ.get("ROAD_SAFER_HEDGE_AFTER", "4")))
+    except (TypeError, ValueError):
+        return 4.0
+
+
+def _attempt_outcome(kind, value, params):
+    """Run one egress attempt in the calling thread. Returns
+    (kind, value, resp, error, timed_out). Side effects (cooldowns,
+    adaptive pace) are applied by the caller only for the outcome it
+    actually uses, so an abandoned hedge loser changes nothing."""
+    resp, err, timed_out = _request_with_deadline(
+        lambda: _egress_request(kind, value, params),
+        deadline=SAFER_ATTEMPT_DEADLINE)
+    return kind, value, resp, err, timed_out
+
+
 def fetch_snapshot(identifier, param="MC_MX", delay=DELAY,
                    direct_first=False, use_cache=True, cache_ttl=None):
     """Fetch one SAFER snapshot. Returns (record_dict, error_or_None).
@@ -708,7 +796,9 @@ def fetch_snapshot(identifier, param="MC_MX", delay=DELAY,
     direct_first=True (single searches): direct first, proxies/relays
     only on failure. False (scans/bulk): proxies -> direct -> relays,
     skipping any egress in cooldown; all cooling = instant
-    rate_limited result, no SAFER request at all.
+    rate_limited result, no SAFER request at all. A scan attempt that
+    runs past the hedge wait is raced against the next egress and
+    the first clean answer wins.
     """
     cache_key = (param, str(identifier))
     if use_cache:
@@ -733,69 +823,119 @@ def fetch_snapshot(identifier, param="MC_MX", delay=DELAY,
         rec["cooldown_rejected"] = True
         return rec, err
 
+    hedge_after = _hedge_after_seconds(direct_first)
     last_err = None
     rate_limited = False
     started = time.time()
-    attempt = 0
-    while attempt < len(attempts):
-        kind, value = attempts[attempt]
-        attempt += 1
-        # Whole-call budget: hung attempts can never exceed
-        # SAFER_TOTAL_BUDGET, so one lookup cannot stall its request.
-        remaining = SAFER_TOTAL_BUDGET - (time.time() - started)
-        if remaining <= 0:
-            break
-        resp, err, timed_out = _request_with_deadline(
-            lambda _k=kind, _v=value: _egress_request(_k, _v, params),
-            deadline=min(SAFER_ATTEMPT_DEADLINE, remaining))
-        if timed_out:
-            last_err = "Fetch timed out (connection stalled)"
-            if kind == "proxy" and not direct_first:
-                # A hung proxy will never answer: drop the remaining
-                # proxies, keep direct + relays.
-                attempts = attempts[:attempt] + [
-                    a for a in attempts[attempt:] if a[0] != "proxy"]
-        elif err is not None:
-            # Dead proxy / network error: rotate immediately. The next
-            # attempt is a different IP, waiting helps nothing.
-            last_err = "Fetch error: %s" % err
-        elif resp.status_code in (403, 429):
-            # This egress IP is blocked / rate-limited: cool THAT IP
-            # down and rotate to the next egress at once. No same-IP
-            # retry; when no egress is left, return rate_limited so
-            # the scan pauses and retries after the cooldown.
-            last_err = "HTTP %s from SAFER" % resp.status_code
-            rate_limited = True
-            _cooldown_trip(_egress_key(kind, value))
+    next_idx = 0          # next attempt in `attempts` not yet launched
+    running = {}          # future -> (kind, value, launched_at)
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+
+    def launch_next():
+        nonlocal next_idx
+        if next_idx >= len(attempts):
             extend()
-            if attempt < len(attempts):
+        if next_idx >= len(attempts):
+            return False
+        kind, value = attempts[next_idx]
+        next_idx += 1
+        fut = pool.submit(_attempt_outcome, kind, value, params)
+        running[fut] = (kind, value, time.monotonic())
+        return True
+
+    try:
+        launch_next()
+        while running:
+            remaining = SAFER_TOTAL_BUDGET - (time.time() - started)
+            if remaining <= 0:
+                break
+            # Wake when an attempt finishes, or when the oldest
+            # running attempt crosses the hedge wait.
+            wait_s = remaining
+            if hedge_after > 0:
+                oldest = min(v[2] for v in running.values())
+                hedge_in = oldest + hedge_after - time.monotonic()
+                if hedge_in <= 0 and len(running) < 2:
+                    if launch_next():
+                        continue
+                elif hedge_in > 0:
+                    wait_s = min(wait_s, hedge_in)
+            done, _ = concurrent.futures.wait(
+                running, timeout=max(0.01, wait_s),
+                return_when=concurrent.futures.FIRST_COMPLETED)
+            if not done:
                 continue
-            _log.warning("SAFER fetch failed for %s %s: %s",
-                         param, identifier, last_err)
-            rec = _error_record(identifier, last_err)
-            rec["rate_limited"] = True
-            return rec, last_err
-        elif resp.status_code == 503 or resp.status_code >= 500:
-            # SAFER itself is struggling: keep the backoff between IPs.
-            last_err = "HTTP %s from SAFER" % resp.status_code
-            extend()
-            if attempt < len(attempts):
-                wait = BACKOFF[min(attempt - 1, len(BACKOFF) - 1)]
-                remaining = SAFER_TOTAL_BUDGET - (time.time() - started)
-                if remaining <= 0:
-                    break
-                time.sleep(min(wait, remaining))
-                continue
-            _log.warning("SAFER fetch failed for %s %s: %s",
-                         param, identifier, last_err)
-            return _error_record(identifier, last_err), last_err
-        else:
-            try:
-                resp.raise_for_status()
-            except requests.RequestException as exc:
-                last_err = "Fetch error: %s" % exc
-            else:
+            for fut in done:
+                kind, value, _launched = running.pop(fut)
+                _k, _v, resp, err, timed_out = fut.result()
+                if timed_out:
+                    last_err = "Fetch timed out (connection stalled)"
+                    _adaptive_backoff()
+                    if kind == "proxy" and not direct_first:
+                        # A hung proxy will never answer: drop the
+                        # remaining proxies, keep direct + relays.
+                        attempts[next_idx:] = [
+                            a for a in attempts[next_idx:]
+                            if a[0] != "proxy"]
+                    if not running:
+                        launch_next()
+                    continue
+                if err is not None:
+                    # Dead proxy / network error: rotate immediately.
+                    # The next attempt is a different IP.
+                    last_err = "Fetch error: %s" % err
+                    _adaptive_backoff()
+                    if not running:
+                        launch_next()
+                    continue
+                if resp.status_code in (403, 429):
+                    # This egress IP is blocked: cool THAT IP down
+                    # and rotate at once. No same-IP retry.
+                    last_err = "HTTP %s from SAFER" % resp.status_code
+                    rate_limited = True
+                    _cooldown_trip(_egress_key(kind, value))
+                    _adaptive_backoff()
+                    if not running and not launch_next():
+                        _log.warning("SAFER fetch failed for %s %s: %s",
+                                     param, identifier, last_err)
+                        rec = _error_record(identifier, last_err)
+                        rec["rate_limited"] = True
+                        return rec, last_err
+                    continue
+                if resp.status_code == 503 or resp.status_code >= 500:
+                    # SAFER itself is struggling. Keep the backoff
+                    # between IPs instead of racing more load at it,
+                    # unless a hedge is already running.
+                    last_err = "HTTP %s from SAFER" % resp.status_code
+                    _adaptive_backoff()
+                    if running:
+                        continue
+                    extend()
+                    if next_idx < len(attempts):
+                        wait = BACKOFF[min(next_idx - 1,
+                                           len(BACKOFF) - 1)]
+                        remaining = SAFER_TOTAL_BUDGET - (
+                            time.time() - started)
+                        if remaining <= 0:
+                            break
+                        time.sleep(min(wait, remaining))
+                        launch_next()
+                        continue
+                    _log.warning("SAFER fetch failed for %s %s: %s",
+                                 param, identifier, last_err)
+                    return _error_record(identifier, last_err), last_err
+                try:
+                    resp.raise_for_status()
+                except requests.RequestException as exc:
+                    last_err = "Fetch error: %s" % exc
+                    _adaptive_backoff()
+                    if not running:
+                        launch_next()
+                    continue
+                # First clean answer wins. Any hedge still running
+                # is abandoned; its outcome is never applied.
                 _cooldown_reset(_egress_key(kind, value))
+                _adaptive_success()
                 rec = parse_snapshot(resp.text, identifier)
                 rec["fetch_error"] = False
                 rec["error"] = ""
@@ -804,9 +944,12 @@ def fetch_snapshot(identifier, param="MC_MX", delay=DELAY,
                 if use_cache and rec.get("found"):
                     _snapshot_cache_put(cache_key, rec)
                 if delay:
-                    time.sleep(delay + random.uniform(0, 0.1))
+                    pause = adaptive_delay() if delay == DELAY else delay
+                    if pause:
+                        time.sleep(pause + random.uniform(0, 0.1))
                 return rec, None
-        extend()
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     _log.warning("SAFER fetch failed for %s %s: %s",
                  param, identifier, last_err or "Fetch error")
     rec = _error_record(identifier, last_err or "Fetch error")
@@ -989,6 +1132,23 @@ def census_batch_size():
         return 250
 
 
+def census_parallel_batches():
+    """How many census batches may be in flight at once.
+
+    With a Socrata app token the limit is generous, so three batches
+    pipeline ahead of the SAFER workers. Anonymous requests throttle
+    hard, so two. ROAD_CENSUS_PARALLEL overrides. A census failure
+    still trips the shared cooldown and the scan falls back to
+    SAFER, so parallelism can never break a scan."""
+    raw = os.environ.get("ROAD_CENSUS_PARALLEL", "").strip()
+    if raw:
+        try:
+            return max(1, min(6, int(raw)))
+        except (TypeError, ValueError):
+            pass
+    return 3 if os.environ.get("ROAD_SOCRATA_APP_TOKEN", "").strip() else 2
+
+
 def _census_cooling():
     with _CENSUS_COOLDOWN_LOCK:
         return _CENSUS_COOLDOWN["until"] > time.monotonic()
@@ -1166,6 +1326,60 @@ def census_skip_record(mc_number, row, selected_cargo, fleet=(None, None),
         "status": status, "note": note, "qualified": False,
         "census_prefilter": True,
     }
+
+def census_provisional_record(mc_number, row, selected_cargo,
+                              fleet=(None, None), commodity_keywords=None,
+                              commodity=None):
+    """Useful Census facts while SAFER confirmation is still pending.
+
+    Returned only when Census says the record and the MC docket are
+    both active and the cargo matches the scan. This is NEVER a
+    Qualified result. Authority is only confirmed by SAFER, so the
+    status says plainly that confirmation is still pending and
+    qualified stays False. Returns None when Census cannot support
+    even this much, so the MC simply waits in the retry queue."""
+    if not row:
+        return None
+    if census_skip_record(mc_number, row, selected_cargo, fleet=fleet,
+                          commodity_keywords=commodity_keywords,
+                          commodity=commodity) is not None:
+        return None
+    status_code = str(row.get("status_code") or "").strip().upper()
+    docket_status = str(row.get("_docket_status") or "").strip().upper()
+    if status_code != "A" or docket_status != "A":
+        return None
+    cargo_names, cats = _census_cargo(row)
+    if not cats or not set(cats) & set(selected_cargo):
+        # Reefer doubt included: without a matching Census cargo
+        # flag there is nothing honest to show yet.
+        return None
+    if commodity_keywords and not (
+            set(cargo_names) & set(commodity_keywords)):
+        return None
+    return {
+        "found": True, "inactive": False,
+        "legal_name": row.get("legal_name") or "",
+        "dba_name": row.get("dba_name") or "",
+        "entity_type": "", "usdot_status": status_code,
+        "usdot_number": str(row.get("dot_number") or ""),
+        "authority_status": "Waiting for SAFER confirmation",
+        "mc_number": str(mc_number),
+        "address_line1": row.get("phy_street") or "",
+        "city": row.get("phy_city") or "",
+        "state": row.get("phy_state") or "",
+        "phone": row.get("phone") or "",
+        "power_units": str(row.get("power_units") or ""),
+        "cargo_carried": cargo_names, "cargo_categories": cats,
+        "raw_title": "", "fetch_error": False, "error": "",
+        "rate_limited": False, "cooldown_rejected": False,
+        "status": "Waiting for SAFER",
+        "note": ("Found in Census and the cargo matches. "
+                 "SAFER confirmation is still pending, so this is "
+                 "not qualified yet."),
+        "qualified": False, "provisional": True,
+        "census_prefilter": True,
+    }
+
 
 # --- FMCSA SMS roadside inspections (detail page only) --------------------
 # The SAFER snapshot carries no inspection data. The public FMCSA SMS site

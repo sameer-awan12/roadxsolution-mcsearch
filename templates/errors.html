@@ -1,41 +1,36 @@
 {% extends "base.html" %}
-{% block title %}Error MCs{% endblock %}
+{% block title %}Waiting Checks{% endblock %}
 {% block content %}
-<div class="hero"><h1>Error MCs</h1>
-<p>These MCs could not be checked. Usually the internet dropped, or SAFER was busy. Press Retry to check them again.</p>
+<div class="hero"><h1>Waiting Checks</h1>
+<p>These MCs could not be checked yet, usually because SAFER was busy or limiting our requests. We keep trying on our own, with a longer wait each time. You do not need to press anything. A check leaves this list as soon as SAFER answers.</p>
 {% if rows %}
-<form method="post" action="{{ url_for('clear_errors') }}" data-confirm="Clear all {{ total }} error MCs?">
+<form method="post" action="{{ url_for('clear_errors') }}" data-confirm="Clear all {{ total }} waiting checks?">
   <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
   <button class="btn secondary" type="submit">Clear all ({{ total }})</button>
 </form>
 {% endif %}</div>
 <div class="card"><div class="table-wrap"><table>
-  <thead><tr><th>MC</th><th>Date Checked</th><th>Status</th><th>Error</th><th>Actions</th></tr></thead>
+  <thead><tr><th>MC</th><th>Status</th><th>Why it is waiting</th><th>Tries</th><th>Next try</th><th>Actions</th></tr></thead>
   <tbody>
   {% for r in rows %}
     <tr>
-      <td><b>MC-{{ r.mc_number }}</b></td>
-      <td>{{ r.checked_at }}</td>
-      <td><span class="pill red">Error</span></td>
-      <td>{{ r.error }}</td>
-      <td><form method="post" action="{{ url_for('retry_error', eid=r.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn small" type="submit">Retry</button></form></td>
+      <td><b>MC-{{ r.mc_number }}</b>{% if r.census and r.census.legal_name %}<br><span class="muted">{{ r.census.legal_name }}{% if r.census.phone %}. {{ r.census.phone }}{% endif %}</span>{% endif %}</td>
+      <td><span class="pill yellow">{{ r.status }}</span></td>
+      <td>{{ r.error }}{% if r.census %}<br><span class="muted">Found in Census and the cargo matches. Not qualified until SAFER confirms.</span>{% endif %}</td>
+      <td>{{ r.attempts }}</td>
+      <td>{% if r.next_retry_in > 0 %}in {{ r.next_retry_in }} sec{% else %}now{% endif %}</td>
+      <td><form method="post" action="{{ url_for('retry_error', eid=r.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn small" type="submit">Try now</button></form></td>
     </tr>
   {% else %}
-    <tr><td colspan="5" class="empty">No error MCs. Good.</td></tr>
+    <tr><td colspan="6" class="empty">Nothing is waiting. Every check finished.</td></tr>
   {% endfor %}
   </tbody>
 </table></div>
 {% if pages > 1 %}
 <div class="pagination">
   {% if prev_url %}<a class="btn secondary" href="{{ prev_url }}">← Previous</a>{% endif %}
-  <span class="muted">Page {{ page }} of {{ pages }}. {{ total }} error MCs</span>
+  <span class="muted">Page {{ page }} of {{ pages }}. {{ total }} waiting checks</span>
   {% if next_url %}<a class="btn secondary" href="{{ next_url }}">Next →</a>{% endif %}
-</div>
-{% endif %}
-{% if not rows %}
-<div class="empty-state">
-  <h3>No error MCs. Good</h3>
-  <p>Every check worked. Nothing to fix here.</p>
 </div>
 {% endif %}
 </div>

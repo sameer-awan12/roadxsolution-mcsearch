@@ -6,6 +6,7 @@ reports and admin user management. Deployable on Render's free tier.
 """
 import concurrent.futures
 from collections import deque
+import heapq
 import csv
 import html
 import hmac
@@ -52,7 +53,8 @@ from safer import (check_mc, check_usdot, search_by_name,
                    fetch_company_officer, fetch_inspections,
                    cooldown_remaining, census_prefilter_enabled,
                    census_batch_size, fetch_census_batch,
-                   census_skip_record)
+                   census_skip_record, census_provisional_record,
+                   census_parallel_batches)
 from commodity import (COMMODITIES, EQUIPMENT_COMMODITIES, commodity_names,
                         equipment_label, expected_trucks,
                         carrier_matches_commodity,
@@ -1596,7 +1598,7 @@ def _safe_check_usdot(usdot, cargo_types):
 
 
 def _write_scan_result(user_id, scan_db_id, scan_id, rec,
-                       current_mc=None):
+                       current_mc=None, conn=None, commit=True):
     """Persist one finished check: log + qualified/error rows + counters.
 
     Runs under the write lock. SQLite writes from parallel workers must
@@ -1605,9 +1607,16 @@ def _write_scan_result(user_id, scan_db_id, scan_id, rec,
     continues after it and never skips a still-retrying MC. Callers
     that pass no watermark keep the old highest-finished behaviour.
     """
+    if rec.get("status") == "Error":
+        # A failed check is never a final scan result any more. The
+        # engine keeps it in the retry queue until SAFER answers or
+        # the user stops the scan.
+        raise ValueError("Error results stay in the retry queue")
     mc = int(rec["mc_number"])
     with _DB_WRITE_LOCK:
-        conn = store.connect()
+        own_conn = conn is None
+        if own_conn:
+            conn = store.connect()
         try:
             _log_check(conn, user_id, scan_id, rec)
             if rec["qualified"]:
@@ -1651,23 +1660,24 @@ def _write_scan_result(user_id, scan_db_id, scan_id, rec,
                         " address_line1, city, state, phone, power_units, checked_at)"
                         " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (user_id, scan_id, "scan", rec["mc_number"]) + vals[1:])
-            if rec["status"] == "Error":
-                conn.execute(
-                    "INSERT INTO error_mcs (user_id, scan_id, source, mc_number,"
-                    " error, checked_at) VALUES (?,?,?,?,?,?)",
-                    (user_id, scan_id, "scan", rec["mc_number"],
-                     rec.get("note") or "Fetch error", now_str()))
+            # SAFER finally answered, so this MC leaves the pending
+            # retry queue in the same transaction as its result.
+            conn.execute(
+                "DELETE FROM pending_checks WHERE user_id=?"
+                " AND source='scan' AND kind='mc' AND identifier=?",
+                (user_id, str(rec["mc_number"])))
             conn.execute(
                 "UPDATE scans SET current_mc=MAX(COALESCE(current_mc,0),?),"
-                " checked=checked+1, qualified=qualified+?, errors=errors+?,"
+                " checked=checked+1, qualified=qualified+?,"
                 " not_found=not_found+? WHERE id=?",
                 (mc if current_mc is None else current_mc,
                  1 if rec["qualified"] else 0,
-                 1 if rec["status"] == "Error" else 0,
                  1 if rec["status"] == "Not Found" else 0, scan_db_id))
-            conn.commit()
+            if commit:
+                conn.commit()
         finally:
-            conn.close()
+            if own_conn:
+                conn.close()
 
 
 def _count_scan_write_error(user_id, scan_db_id, scan_id, rec,
@@ -1704,22 +1714,40 @@ def _count_scan_write_error(user_id, scan_db_id, scan_id, rec,
 
 
 # --- scan retry queue ------------------------------------------------------
-# A fetch Error during a scan is usually transient. Above all SAFER
-# rate-limiting/blocking the egress IP after ~500 fast checks (HTTP
-# 403/429). Recording those MCs as final Errors and marching on was the
-# "500 ke baad sab error" bug: the whole rest of the range errored and
-# hammering the blocked IP made the block longer. Now a failed MC goes
-# back into the retry queue: rate-limited MCs pause the whole scan for
-# the shared SAFER cooldown (safer.cooldown_remaining) and are retried
-# first when it lifts; other fetch errors retry at the end of the queue
-# while other MCs proceed. Only after SCAN_MAX_ATTEMPTS real attempts
-# is an MC recorded as a final Error. Counters (checked/qualified/
-# errors) move only on the final result, never per retry.
-try:
-    SCAN_MAX_ATTEMPTS = max(
-        1, int(os.environ.get("ROAD_SCAN_MAX_ATTEMPTS", "5")))
-except (TypeError, ValueError):
-    SCAN_MAX_ATTEMPTS = 5
+# A failed check during a scan is transient. Above all SAFER
+# rate-limiting or blocking the egress IP after a burst of checks.
+# Recording those MCs as final Errors was the old bug where every MC
+# after the block turned into an Error. Now a failed MC stays in the
+# retry queue with a growing wait between tries, the rest of the
+# scan carries on, and the MC only leaves the queue when SAFER
+# answers or the user presses Stop. There is no attempt limit and
+# no final Error. A record SAFER says does not exist is Not Found,
+# a final answer that is never retried. Counters move only on the
+# final result, never per retry. The queue is mirrored in the
+# pending_checks table with the reason in plain words, so Stop and
+# Resume, the dashboard and the waiting list all show the same
+# truth, and Census facts found so far show as provisional, never
+# as Qualified.
+
+
+def _retry_backoff_seconds(attempt):
+    """Wait before the next try of a failed MC: 30s, 1m, 2m, 5m and
+    then 5m each time. ROAD_SCAN_RETRY_BASE and ROAD_SCAN_RETRY_CAP
+    tune it in seconds. Tests shrink both. The older
+    ROAD_SCAN_RETRY_PAUSE still works as the base when set."""
+    raw_base = os.environ.get("ROAD_SCAN_RETRY_BASE") or \
+        os.environ.get("ROAD_SCAN_RETRY_PAUSE")
+    try:
+        base = float(raw_base) if raw_base else 30.0
+    except (TypeError, ValueError):
+        base = 30.0
+    try:
+        cap = float(os.environ.get("ROAD_SCAN_RETRY_CAP", "300"))
+    except (TypeError, ValueError):
+        cap = 300.0
+    base = max(0.0, base)
+    cap = max(base, cap)
+    return min(cap, base * (2 ** max(0, attempt - 1)))
 
 
 def _is_rate_limited(rec):
@@ -1729,11 +1757,25 @@ def _is_rate_limited(rec):
     return "HTTP 403" in text or "HTTP 429" in text
 
 
+def _human_error_reason(rec):
+    """Why a check could not finish, in plain words for the user."""
+    text = ("%s %s" % (rec.get("note") or "",
+                       rec.get("error") or "")).lower()
+    if _is_rate_limited(rec):
+        return ("SAFER is limiting our requests right now. "
+                "We will try again after a short wait.")
+    if "timed out" in text or "timeout" in text or "stalled" in text:
+        return "SAFER took too long to answer. We will try again."
+    if "http 5" in text:
+        return "SAFER had a server problem. We will try again."
+    if "could not save" in text:
+        return "We could not save this check. We will try again."
+    return "The check could not finish. We will try again."
+
+
 def _retry_pause_seconds(attempt):
-    """How long the scan pauses before retrying rate-limited MCs: the
-    shared SAFER cooldown when one is running, else a small exponential
-    fallback (mocked/cooldown-free paths). ROAD_SCAN_RETRY_PAUSE sets
-    the fallback base in seconds (tests shrink it)."""
+    """Wait before retrying after a rate limit: the shared SAFER
+    cooldown when one is running, else the normal backoff."""
     remaining = 0.0
     try:
         remaining = cooldown_remaining()
@@ -1741,55 +1783,238 @@ def _retry_pause_seconds(attempt):
         remaining = 0.0
     if remaining > 0:
         return remaining
+    return _retry_backoff_seconds(attempt)
+
+
+def _pending_upsert(user_id, scan_id, source, kind, identifier,
+                    status, reason, attempts, next_retry_at,
+                    census_rec=None, cargo_types=None, conn=None):
+    """Mirror one waiting check in pending_checks. Best effort. A
+    failure here must never kill the scan, because the in-memory
+    queue still holds the MC."""
     try:
-        base = float(os.environ.get("ROAD_SCAN_RETRY_PAUSE", "5"))
+        with _DB_WRITE_LOCK:
+            own_conn = conn is None
+            if own_conn:
+                conn = store.connect()
+            try:
+                conn.execute(
+                    "INSERT INTO pending_checks (user_id, scan_id, source,"
+                    " kind, identifier, status, reason, attempts,"
+                    " next_retry_at, census_json, cargo_types, created_at,"
+                    " updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                    " ON CONFLICT(user_id, source, kind, identifier)"
+                    " DO UPDATE SET scan_id=excluded.scan_id,"
+                    " status=excluded.status, reason=excluded.reason,"
+                    " attempts=excluded.attempts,"
+                    " next_retry_at=excluded.next_retry_at,"
+                    " census_json=COALESCE(excluded.census_json,"
+                    " pending_checks.census_json),"
+                    " cargo_types=COALESCE(excluded.cargo_types,"
+                    " pending_checks.cargo_types),"
+                    " updated_at=excluded.updated_at",
+                    (user_id, scan_id, source, kind, str(identifier),
+                     status, reason, attempts, next_retry_at,
+                     json.dumps(census_rec) if census_rec else None,
+                     json.dumps(list(cargo_types)) if cargo_types
+                     else None, now_str(), now_str()))
+                conn.commit()
+            finally:
+                if own_conn:
+                    conn.close()
+    except Exception:
+        app.logger.exception("Could not save pending check %s",
+                             identifier)
+
+
+def _pending_delete(user_id, source, kind, identifier):
+    try:
+        with _DB_WRITE_LOCK:
+            conn = store.connect()
+            try:
+                conn.execute(
+                    "DELETE FROM pending_checks WHERE user_id=?"
+                    " AND source=? AND kind=? AND identifier=?",
+                    (user_id, source, kind, str(identifier)))
+                conn.commit()
+            finally:
+                conn.close()
+    except Exception:
+        app.logger.exception("Could not clear pending check %s",
+                             identifier)
+
+
+def _census_cache_ttl():
+    """Seconds a Census row may be reused (default 6 hours). Census
+    changes slowly, and a repeat scan should not ask Socrata for
+    the same MCs again. ROAD_CENSUS_CACHE_TTL=0 turns it off."""
+    try:
+        return max(0.0, float(
+            os.environ.get("ROAD_CENSUS_CACHE_TTL", "21600")))
     except (TypeError, ValueError):
-        base = 5.0
-    return min(60.0, max(0.0, base) * (2 ** max(0, attempt - 1)))
+        return 21600.0
+
+
+def _fetch_census_batch_cached(batch):
+    """Census batch with the DB cache in front of Socrata.
+
+    Cached rows and cached misses are served locally. Only the
+    MCs the cache does not know go to Socrata, in one query, and a
+    successful answer is stored for next time. A failed query
+    returns None exactly like fetch_census_batch, so the batch
+    falls back to SAFER and nothing is cached from a failure."""
+    ttl = _census_cache_ttl()
+    mcs = [str(int(m)) for m in batch]
+    if ttl <= 0 or not census_prefilter_enabled():
+        return fetch_census_batch(batch)
+    now = time.time()
+    out = {}
+    misses = []
+    try:
+        conn = store.connect()
+        try:
+            marks = ",".join("?" for _ in mcs)
+            rows = conn.execute(
+                "SELECT mc_number, row_json, fetched_at"
+                " FROM census_cache WHERE mc_number IN (%s)" % marks,
+                mcs).fetchall()
+        finally:
+            conn.close()
+    except Exception:
+        rows = []
+    fresh = {}
+    for row in rows:
+        if now - (row["fetched_at"] or 0) <= ttl:
+            fresh[row["mc_number"]] = row["row_json"]
+    for mc in mcs:
+        if mc in fresh:
+            if fresh[mc]:
+                try:
+                    out[mc] = json.loads(fresh[mc])
+                except (TypeError, ValueError):
+                    misses.append(mc)
+        else:
+            misses.append(mc)
+    if not misses:
+        return out
+    fetched = fetch_census_batch([int(m) for m in misses])
+    if fetched is None:
+        # Census is unhappy. Cached rows we already have are still
+        # honest, so use them and let SAFER decide the rest. With
+        # nothing cached, report the failure as before.
+        return out if out else None
+    out.update(fetched)
+    try:
+        with _DB_WRITE_LOCK:
+            conn = store.connect()
+            try:
+                conn.executemany(
+                    "INSERT INTO census_cache (mc_number, row_json,"
+                    " fetched_at) VALUES (?,?,?)"
+                    " ON CONFLICT(mc_number) DO UPDATE SET"
+                    " row_json=excluded.row_json,"
+                    " fetched_at=excluded.fetched_at",
+                    [(mc, json.dumps(fetched[mc]) if mc in fetched
+                      else None, now) for mc in misses])
+                conn.execute(
+                    "DELETE FROM census_cache WHERE fetched_at < ?",
+                    (now - max(ttl * 4, 86400),))
+                conn.commit()
+            finally:
+                conn.close()
+    except Exception:
+        app.logger.exception("Could not store census cache rows")
+    return out
+
+
+def _persist_scan_stats(scan_db_id, stats, conn=None):
+    """Store the live scan counters the dashboard reads after the
+    run ends. During the run the same numbers live in memory."""
+    try:
+        with _DB_WRITE_LOCK:
+            own_conn = conn is None
+            if own_conn:
+                conn = store.connect()
+            try:
+                conn.execute(
+                    "UPDATE scans SET census_skipped=?, safer_calls=?,"
+                    " provisional=?, retrying=? WHERE id=?",
+                    (stats.get("census_skipped", 0),
+                     stats.get("safer_calls", 0),
+                     stats.get("provisional", 0),
+                     stats.get("retrying", 0), scan_db_id))
+                conn.commit()
+            finally:
+                if own_conn:
+                    conn.close()
+    except Exception:
+        app.logger.exception("Could not store scan stats")
+
 
 
 def run_scan(user_id, scan_db_id, scan_id, start_mc, end_mc, cargo_types,
              fleet=(None, None), commodity=None):
     """Background thread: walk an MC range, checking each against SAFER.
 
-    Census pre-filter first (safer.fetch_census_batch): batches of MCs
-    are looked up in the FMCSA Company Census in ONE Socrata query;
-    MCs census proves cannot qualify are recorded as Skip without a
-    SAFER call, candidates are SAFER-verified (Qualified only after
-    SAFER), and any census failure sends the batch down the SAFER
-    path. ROAD_CENSUS_PREFILTER=0 disables it.
+    Census pre-filter first, pipelined: census batches are fetched
+    in parallel ahead of the SAFER workers, so while one batch of
+    candidates is being verified on SAFER the next batches are
+    already on their way. MCs census proves cannot qualify are
+    recorded as Skip without a SAFER call. Candidates are verified
+    on SAFER and Qualified only after SAFER confirms. Any census
+    failure sends that batch down the SAFER path.
 
-    Sliding window: SCAN_WORKERS SAFER checks are always in flight and
-    a finished check is replaced immediately. Failed checks go to the
-    retry queue instead of becoming instant Errors.
+    A failed SAFER check never becomes a final Error. The MC waits
+    in the retry queue with a growing wait, the rest of the scan
+    carries on, and it is tried again until SAFER answers or the
+    user presses Stop. While it waits, Census facts that match show
+    as provisional, clearly not Qualified. Not Found is a final
+    answer and is never retried.
 
-    current_mc is a contiguous watermark. The highest MC such that
-    every MC up to it has a final result. So Stop + Resume never
-    skips an MC that was still retrying/in flight (it may re-check a
-    few already-finished MCs after the watermark; writes dedupe).
-
-    fleet=(min_pu, max_pu) is the scan-time Fleet Size filter and
-    commodity the scan-time Commodity filter (see dashboard form)."""
-    stop = RUNNING_SCANS[user_id]["stop"]
+    current_mc is a contiguous watermark, the highest MC such that
+    every MC up to it has a final result, so Stop and Resume never
+    skip an MC that was still waiting to retry."""
+    entry = RUNNING_SCANS[user_id]
+    stop = entry["stop"]
     started = time.time()
+    stats = {"census_skipped": 0, "safer_calls": 0, "provisional": 0,
+             "retrying": 0, "next_retry_at": 0.0,
+             "started_at": started}
+    entry["stats"] = stats
     commodity_keywords = None
     if commodity:
-        commodity_keywords = (COMMODITIES.get(commodity) or {}).get(
+        commodity_keywords = (COMMODENCIES.get(commodity) or {}).get(
             "keywords")
+    write_conn = store.connect()
+    census_pool = concurrent.futures.ThreadPoolExecutor(
+        max_workers=max(1, census_parallel_batches()))
     try:
-        pending = deque(range(start_mc, end_mc + 1))
+        # Fresh MCs in range order. Taken MCs are marked in a set
+        # instead of removed from a deque, so census skips anywhere
+        # in the next stretch can be written in one big batch.
+        pending = list(range(start_mc, end_mc + 1))
+        pending_taken = set()
+        pending_left = len(pending)
+        pending_idx = 0
+        retry_heap = []       # (due_monotonic, seq, mc)
+        retry_seq = 0
         attempts = {}
         completed = set()
         watermark = start_mc - 1
-        pause_until = 0.0
+        finalized = 0
         in_flight = {}
         last_demo_check = 0.0
+        pause_until = 0.0     # no new SAFER dispatch while blocked
         census_rows = {}
         census_checked = set()
+        census_skip_cache = {}
+        census_futures = {}   # future -> batch list
+        census_next = start_mc
+        census_parallel = census_parallel_batches()
+        provisional_shown = set()
+        last_stats_persist = 0.0
 
-        def finalize(mc, rec):
-            """Apply scan filters, advance the watermark, persist."""
-            nonlocal watermark
+        def apply_filters(rec):
             if rec.get("qualified"):
                 if commodity and not carrier_matches_commodity(
                         rec.get("cargo_carried") or [], commodity):
@@ -1812,175 +2037,406 @@ def run_scan(user_id, scan_db_id, scan_id, start_mc, end_mc, cargo_types,
                                    " outside the %s range"
                                    % (rec.get("power_units")
                                       or "unknown", rng))
-            completed.add(mc)
+            return rec
+
+        def prospective_watermark(extra_mcs):
+            done = completed | set(extra_mcs)
+            wm = watermark
+            while wm + 1 in done:
+                wm += 1
+            return wm
+
+        def mark_completed(mcs):
+            nonlocal watermark, finalized
+            for mc in mcs:
+                completed.add(mc)
+                finalized += 1
+                provisional_shown.discard(mc)
             while watermark + 1 in completed:
                 watermark += 1
                 completed.discard(watermark)
+            stats["provisional"] = len(provisional_shown)
+
+        def schedule_retry(mc, rec, wait_s):
+            """Put a failed MC back in the queue. It is never final."""
+            nonlocal retry_seq
+            due = time.monotonic() + max(0.0, wait_s)
+            retry_seq += 1
+            heapq.heappush(retry_heap, (due, retry_seq, mc))
+            reason = _human_error_reason(rec)
+            prov = None
+            row = census_rows.get(mc)
+            if row:
+                prov = census_provisional_record(
+                    mc, row, cargo_types, fleet=fleet,
+                    commodity_keywords=commodity_keywords,
+                    commodity=commodity)
+            if prov is not None and mc not in provisional_shown:
+                provisional_shown.add(mc)
+                stats["provisional"] = len(provisional_shown)
+                try:
+                    with _DB_WRITE_LOCK:
+                        _log_check(write_conn, user_id, scan_id, prov)
+                        write_conn.commit()
+                except Exception:
+                    write_conn.rollback()
+                    app.logger.exception(
+                        "Scan %s: could not log provisional MC %s",
+                        scan_id, mc)
+            _pending_upsert(
+                user_id, scan_id, "scan", "mc", mc,
+                "Waiting for SAFER" if prov else "Retrying",
+                reason, attempts.get(mc, 0),
+                time.time() + max(0.0, wait_s),
+                census_rec=prov, cargo_types=cargo_types,
+                conn=write_conn)
+            stats["retrying"] = len(retry_heap)
+            stats["next_retry_at"] = time.time() + max(
+                0.0, retry_heap[0][0] - time.monotonic())
+
+        def finalize_batch(pairs):
+            """Persist final results. Census skips arrive in batches
+            and commit once. A write failure puts those MCs back in
+            the retry queue instead of recording Errors, and the
+            counters only move for results that were saved."""
+            if not pairs:
+                return
+            pairs = [(mc, apply_filters(rec)) for mc, rec in pairs]
+            wm = prospective_watermark([mc for mc, _r in pairs])
+            if len(pairs) > 1 and all(
+                    rec.get("census_prefilter") and not rec.get("qualified")
+                    for _mc, rec in pairs):
+                # Fast path for census skip batches. One executemany
+                # per table and one counter update, instead of four
+                # statements and a commit pattern per MC. Same rows,
+                # same transaction, so Stop loses nothing saved.
+                try:
+                    with _DB_WRITE_LOCK:
+                        write_conn.executemany(
+                            "INSERT INTO scan_log (user_id, scan_id,"
+                            " mc_number, status, entity, power_units,"
+                            " cargo, checked_at, note)"
+                            " VALUES (?,?,?,?,?,?,?,?,?)",
+                            [(user_id, scan_id, rec["mc_number"],
+                              rec["status"],
+                              rec.get("entity_type") or "",
+                              rec.get("power_units") or "",
+                              ", ".join(rec.get("cargo_carried") or []),
+                              now_time(), rec.get("note") or "")
+                             for _mc, rec in pairs])
+                        write_conn.executemany(
+                            "INSERT INTO check_history (user_id,"
+                            " mc_number, authority_status, checked_at)"
+                            " VALUES (?,?,?,?)",
+                            [(user_id, rec["mc_number"],
+                              rec.get("authority_status") or "",
+                              now_str()) for _mc, rec in pairs])
+                        write_conn.executemany(
+                            "DELETE FROM pending_checks WHERE user_id=?"
+                            " AND source='scan' AND kind='mc'"
+                            " AND identifier=?",
+                            [(user_id, str(mc)) for mc, _r in pairs])
+                        write_conn.execute(
+                            "UPDATE scans SET"
+                            " current_mc=MAX(COALESCE(current_mc,0),?),"
+                            " checked=checked+?, not_found=not_found+?"
+                            " WHERE id=?",
+                            (wm, len(pairs),
+                             sum(1 for _mc, rec in pairs
+                                 if rec["status"] == "Not Found"),
+                             scan_db_id))
+                        write_conn.commit()
+                except Exception:
+                    write_conn.rollback()
+                    for pair in pairs:
+                        finalize_batch([pair])
+                    return
+                mark_completed([mc for mc, _r in pairs])
+                return
             try:
-                _write_scan_result(user_id, scan_db_id, scan_id,
-                                   rec, current_mc=watermark)
+                for _mc, rec in pairs:
+                    _write_scan_result(user_id, scan_db_id, scan_id,
+                                       rec, current_mc=wm,
+                                       conn=write_conn, commit=False)
+                with _DB_WRITE_LOCK:
+                    write_conn.commit()
             except Exception:
-                # One failed write must not kill the scan: count that
-                # MC as a final error and keep going.
+                write_conn.rollback()
+                if len(pairs) > 1:
+                    # One bad row must not hold the whole batch.
+                    for pair in pairs:
+                        finalize_batch([pair])
+                    return
+                mc, rec = pairs[0]
                 app.logger.exception(
-                    "Scan %s: failed to write result for MC %s",
-                    scan_id, rec.get("mc_number"))
-                _count_scan_write_error(
-                    user_id, scan_db_id, scan_id, rec,
-                    current_mc=watermark)
+                    "Scan %s: failed to write result for MC %s. "
+                    "It stays in the retry queue.", scan_id, mc)
+                schedule_retry(mc, {"note": "Could not save this check"},
+                               _retry_backoff_seconds(
+                                   attempts.get(mc, 1)))
+                return
+            mark_completed([mc for mc, _r in pairs])
 
-        def census_fetch_ahead():
-            """Fetch the next census batch for unchecked pending MCs.
+        def census_skip_for(mc):
+            if mc in census_skip_cache:
+                return census_skip_cache[mc]
+            row = census_rows.get(mc)
+            if not row:
+                return None
+            rec = census_skip_record(
+                mc, row, cargo_types, fleet=fleet,
+                commodity_keywords=commodity_keywords,
+                commodity=commodity)
+            census_skip_cache[mc] = rec
+            return rec
 
-            Runs on the scan thread while SAFER checks are in flight,
-            so the query overlaps them; only the first batch delays
-            the scan start. Failure marks the batch checked (all
-            candidates). Safer's census cooldown stops re-querying."""
+        def collect_census():
+            nonlocal census_parallel
+            done = [f for f in census_futures if f.done()]
+            for fut in done:
+                batch = census_futures.pop(fut)
+                try:
+                    rows = fut.result()
+                except Exception:
+                    app.logger.exception("Census pre-filter failed")
+                    rows = None
+                if rows is None:
+                    # Census is unhappy. Slow the pipeline right
+                    # down and let SAFER handle these MCs.
+                    census_parallel = 1
+                census_checked.update(batch)
+                if rows:
+                    census_rows.update(
+                        {int(mc): row for mc, row in rows.items()})
+
+        def submit_census_ahead():
+            nonlocal census_next
             if not census_prefilter_enabled():
                 return
-            batch = []
-            for mc in pending:
-                if mc not in census_checked:
-                    batch.append(mc)
-                    if len(batch) >= census_batch_size():
-                        break
-            if not batch:
-                return
-            try:
-                rows = fetch_census_batch(batch)
-            except Exception:
-                app.logger.exception("Census pre-filter failed")
-                rows = None
-            census_checked.update(batch)
-            if rows:
-                census_rows.update(
-                    {int(mc): row for mc, row in rows.items()})
+            while (len(census_futures) < census_parallel
+                   and census_next <= end_mc):
+                batch_end = min(end_mc,
+                                census_next + census_batch_size() - 1)
+                batch = list(range(census_next, batch_end + 1))
+                census_next = batch_end + 1
+                fut = census_pool.submit(
+                    _fetch_census_batch_cached, batch)
+                census_futures[fut] = batch
+
+        def census_ready(mc):
+            return (not census_prefilter_enabled()
+                    or mc in census_checked)
+
+        def take_fresh(mc):
+            nonlocal pending_left
+            pending_taken.add(mc)
+            pending_left -= 1
+            return mc
+
+        def fresh_window(limit=1000):
+            nonlocal pending_idx
+            while pending_idx < len(pending) and \
+                    pending[pending_idx] in pending_taken:
+                pending_idx += 1
+            out = []
+            for mc in pending[pending_idx:]:
+                if mc in pending_taken:
+                    continue
+                out.append(mc)
+                if len(out) >= limit:
+                    break
+            return out
 
         with concurrent.futures.ThreadPoolExecutor(
                 max_workers=SCAN_WORKERS) as ex:
-            while pending or in_flight:
+            while pending_left or retry_heap or in_flight:
                 if stop.is_set():
                     break
-                # A demo trial can end while a scan is running. Stop
-                # the run instead of checking for free (checked every
-                # few seconds; it is a DB read).
                 now = time.monotonic()
                 if now - last_demo_check >= 5.0:
                     last_demo_check = now
                     if _demo_expired_for(user_id):
                         stop.set()
                         break
+                collect_census()
+                submit_census_ahead()
+
+                # Census-proven skips finalize in batches and never
+                # occupy a SAFER worker, even while SAFER is blocked.
+                skip_pairs = []
+                for mc in fresh_window(1000):
+                    if len(skip_pairs) >= 100:
+                        break
+                    if not census_ready(mc):
+                        continue
+                    rec = census_skip_for(mc)
+                    if rec is None:
+                        continue
+                    take_fresh(mc)
+                    skip_pairs.append((mc, rec))
+                if skip_pairs:
+                    stats["census_skipped"] += len(skip_pairs)
+                    finalize_batch(skip_pairs)
+                    continue
+
+                # Fill free SAFER workers. Due retries first, then
+                # fresh MCs in range order. While SAFER is blocking
+                # us, fresh dispatch pauses but census work above
+                # keeps moving.
                 if now >= pause_until:
-                    census_fetch_ahead()
-                    while pending and not stop.is_set():
-                        # Fetch the next census batch as soon as the
-                        # front MC is unchecked. Otherwise MCs past
-                        # the first batch would go to SAFER unverified
-                        # by census while workers are free.
-                        if pending[0] not in census_checked:
-                            census_fetch_ahead()
-                        # Census-proven skips finalize instantly and
-                        # never occupy a SAFER worker slot.
-                        mc = pending[0]
-                        row = census_rows.get(mc)
-                        skip_rec = census_skip_record(
-                            mc, row, cargo_types, fleet=fleet,
-                            commodity_keywords=commodity_keywords,
-                            commodity=commodity) if row else None
-                        if skip_rec is not None:
-                            pending.popleft()
-                            finalize(mc, skip_rec)
-                            continue
-                        if len(in_flight) >= SCAN_WORKERS:
-                            # Workers full: still finalize census
-                            # skips sitting behind candidates.
-                            ahead = None
-                            for cand in list(pending)[:250]:
-                                row2 = census_rows.get(cand)
-                                rec2 = census_skip_record(
-                                    cand, row2, cargo_types,
-                                    fleet=fleet,
-                                    commodity_keywords=commodity_keywords,
-                                    commodity=commodity) if row2 else None
-                                if rec2 is not None:
-                                    ahead = (cand, rec2)
+                    while len(in_flight) < SCAN_WORKERS \
+                            and not stop.is_set():
+                        # Due retries and fresh MCs share the
+                        # workers. Retries never starve the rest
+                        # of the range, and fresh MCs never push a
+                        # waiting MC to the back forever.
+                        retry_due = bool(
+                            retry_heap and retry_heap[0][0] <= now)
+                        retry_running = sum(
+                            1 for _m, is_retry in in_flight.values()
+                            if is_retry)
+                        fresh_mc = None
+                        if pending_left:
+                            for cand in fresh_window(1000):
+                                if census_ready(cand) and \
+                                        census_skip_for(cand) is None:
+                                    fresh_mc = cand
                                     break
-                            if ahead is None:
-                                break
-                            pending.remove(ahead[0])
-                            finalize(ahead[0], ahead[1])
-                            continue
-                        pending.popleft()
+                        mc = None
+                        is_retry = False
+                        if retry_due and (
+                                fresh_mc is None
+                                or retry_running
+                                < max(1, SCAN_WORKERS // 2)):
+                            _due, _seq, mc = heapq.heappop(retry_heap)
+                            stats["retrying"] = len(retry_heap)
+                            is_retry = True
+                        elif fresh_mc is not None:
+                            # Census skips are never dispatched.
+                            # The skip batch above finalizes them
+                            # without a SAFER slot.
+                            mc = take_fresh(fresh_mc)
+                        elif retry_due:
+                            _due, _seq, mc = heapq.heappop(retry_heap)
+                            stats["retrying"] = len(retry_heap)
+                            is_retry = True
+                        else:
+                            break
                         attempts[mc] = attempts.get(mc, 0) + 1
+                        stats["safer_calls"] += 1
                         in_flight[ex.submit(
-                            _safe_check_mc, mc, cargo_types)] = mc
+                            _safe_check_mc, mc, cargo_types)] = \
+                            (mc, is_retry)
+
+                if now - last_stats_persist >= 5.0:
+                    last_stats_persist = now
+                    stats["retrying"] = len(retry_heap)
+                    if retry_heap:
+                        stats["next_retry_at"] = time.time() + max(
+                            0.0, retry_heap[0][0] - now)
+                    _persist_scan_stats(scan_db_id, stats,
+                                        conn=write_conn)
+
                 if not in_flight:
-                    if not pending:
+                    if not pending_left and not retry_heap:
                         break
-                    # Paused for the SAFER cooldown with nothing
-                    # running: wait stop-aware, then retry.
-                    wait_s = max(0.0, pause_until - time.monotonic())
-                    if stop.wait(timeout=min(wait_s, 0.5)):
-                        break
+                    # Wait for the next retry, the next census
+                    # batch, or the end of the block pause. Wake
+                    # often enough that Stop feels instant.
+                    waits = [0.5]
+                    if retry_heap:
+                        waits.append(max(
+                            0.01, retry_heap[0][0] - time.monotonic()))
+                    if pause_until > time.monotonic():
+                        waits.append(pause_until - time.monotonic())
+                    stop.wait(timeout=min(waits))
                     continue
                 done, _ = concurrent.futures.wait(
-                    in_flight, timeout=0.5,
+                    in_flight, timeout=0.25,
                     return_when=concurrent.futures.FIRST_COMPLETED)
                 for fut in done:
-                    mc = in_flight.pop(fut)
+                    mc, _is_retry = in_flight.pop(fut)
                     if stop.is_set():
-                        continue  # discarded; resume re-checks it
+                        continue  # discarded. Resume re-checks it.
                     rec = fut.result()
                     if rec.get("status") == "Error":
                         if rec.get("cooldown_rejected"):
-                            # Never reached SAFER (all IPs cooling):
-                            # does not burn an attempt.
-                            attempts[mc] = max(0, attempts.get(mc, 1) - 1)
-                            pending.appendleft(mc)
-                            pause_until = max(
-                                pause_until,
-                                time.monotonic()
-                                + _retry_pause_seconds(attempts[mc] + 1))
-                            continue
-                        if attempts.get(mc, 1) < SCAN_MAX_ATTEMPTS:
-                            if _is_rate_limited(rec):
-                                pending.appendleft(mc)
+                            # Never reached SAFER. Does not count as
+                            # an attempt.
+                            attempts[mc] = max(
+                                0, attempts.get(mc, 1) - 1)
+                            wait_s = _retry_pause_seconds(
+                                attempts[mc] + 1)
+                        elif _is_rate_limited(rec):
+                            wait_s = _retry_pause_seconds(attempts[mc])
+                            # Pause fresh dispatch only while every
+                            # egress is cooling, so the whole range
+                            # does not churn through instant
+                            # rejections. One blocked IP must not
+                            # stop checks through the others.
+                            cooling = 0.0
+                            try:
+                                cooling = cooldown_remaining()
+                            except Exception:
+                                cooling = 0.0
+                            if cooling > 0:
                                 pause_until = max(
                                     pause_until,
                                     time.monotonic()
-                                    + _retry_pause_seconds(attempts[mc]))
-                            else:
-                                # Transient fetch error: retry at the
-                                # end while other MCs proceed.
-                                pending.append(mc)
-                            continue
-                    finalize(mc, rec)
+                                    + min(cooling, 60.0))
+                        else:
+                            wait_s = _retry_backoff_seconds(attempts[mc])
+                        schedule_retry(mc, rec, wait_s)
+                        continue
+                    finalize_batch([(mc, rec)])
             for fut in in_flight:
                 fut.cancel()
     finally:
+        census_pool.shutdown(wait=False, cancel_futures=True)
         duration = int(time.time() - started)
         status = "Stopped" if stop.is_set() else "Completed"
-        conn = store.connect()
+        if status == "Completed":
+            stats["retrying"] = 0
+            stats["provisional"] = 0
+            stats["next_retry_at"] = 0.0
+        else:
+            # Unfinished MCs are waiting, not errors. Resume picks
+            # them up from the watermark.
+            stats["retrying"] = max(
+                stats.get("retrying", 0),
+                (end_mc - start_mc + 1) - finalized
+                if "finalized" in locals() else 0)
         try:
-            conn.execute(
-                "UPDATE scans SET status=?, finished_at=?, duration_seconds=?"
-                " WHERE id=?", (status, now_str(), duration, scan_db_id))
-            conn.commit()
+            _persist_scan_stats(scan_db_id, stats, conn=write_conn)
+            with _DB_WRITE_LOCK:
+                write_conn.execute(
+                    "UPDATE scans SET status=?, finished_at=?,"
+                    " duration_seconds=? WHERE id=?",
+                    (status, now_str(), duration, scan_db_id))
+                write_conn.commit()
         finally:
-            conn.close()
+            write_conn.close()
         RUNNING_SCANS.pop(user_id, None)
-        # The global scan slot is released when the run ends, and old
-        # log rows are pruned now (see _prune_old_logs. Log rows only).
         _release_scan_slot()
         _prune_old_logs()
+        # Old error MCs recheck themselves in the background. A
+        # stopped scan's own waiting MCs stay paused for Resume.
+        _start_auto_recheck(
+            user_id, exclude_scan_id=scan_id if stop.is_set() else None)
 
 
 
-def _write_motus_result(user_id, run_db_id, kind, usdot, rec):
-    """Persist one finished Motus/Register check (same pattern as scans)."""
+def _write_motus_result(user_id, run_db_id, kind, usdot, rec,
+                        conn=None, commit=True):
+    """Persist one finished Motus/Register check (same pattern as scans).
+    A failed check never lands here. It stays in the retry queue."""
+    if rec.get("status") == "Error":
+        raise ValueError("Error results stay in the retry queue")
     source = "motus" if kind == "motus" else "register"
     with _DB_WRITE_LOCK:
-        conn = store.connect()
+        own_conn = conn is None
+        if own_conn:
+            conn = store.connect()
         try:
             _log_check(conn, user_id, "motus-%s" % run_db_id, rec)
             if rec["qualified"]:
@@ -2018,57 +2474,94 @@ def _write_motus_result(user_id, run_db_id, kind, usdot, rec):
                         " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (user_id, "motus-%s" % run_db_id, source,
                          rec["mc_number"]) + vals[1:])
-            if rec["status"] == "Error":
-                conn.execute(
-                    "INSERT INTO error_mcs (user_id, scan_id, source, mc_number,"
-                    " error, checked_at) VALUES (?,?,?,?,?,?)",
-                    (user_id, "motus-%s" % run_db_id, source,
-                     rec["mc_number"], rec.get("note") or "Fetch error",
-                     now_str()))
+            conn.execute(
+                "DELETE FROM pending_checks WHERE user_id=?"
+                " AND source=? AND kind='usdot' AND identifier=?",
+                (user_id, source, str(usdot)))
             conn.execute(
                 "UPDATE motus_runs SET checked=checked+1,"
-                " qualified=qualified+?, errors=errors+? WHERE id=?",
-                (1 if rec["qualified"] else 0,
-                 1 if rec["status"] == "Error" else 0, run_db_id))
-            conn.commit()
+                " qualified=qualified+? WHERE id=?",
+                (1 if rec["qualified"] else 0, run_db_id))
+            if commit:
+                conn.commit()
         finally:
-            conn.close()
+            if own_conn:
+                conn.close()
 
 
 def run_motus(user_id, run_db_id, kind, usdots, cargo_types):
     """Background thread: check a pasted list of USDOTs against SAFER.
 
-    Same sliding-window + retry-queue engine as run_scan: a finished
-    check is replaced immediately, rate-limited USDOTs pause the run
-    for the SAFER cooldown and retry instead of becoming Errors, and
-    only a USDOT that exhausts SCAN_MAX_ATTEMPTS is a final Error.
-    Counters move only on final results."""
-    stop = RUNNING_MOTUS[user_id]["stop"]
+    Same engine as run_scan. A failed check waits in the retry
+    queue with a growing wait and is tried again until SAFER
+    answers or the user stops the run. No final Errors. Counters
+    move only on final results."""
+    entry = RUNNING_MOTUS[user_id]
+    stop = entry["stop"]
+    source = "motus" if kind == "motus" else "register"
+    stats = {"safer_calls": 0, "retrying": 0, "next_retry_at": 0.0,
+             "started_at": time.time()}
+    entry["stats"] = stats
+    write_conn = store.connect()
     try:
         pending = deque(enumerate(usdots))
+        retry_heap = []
+        retry_seq = 0
         attempts = {}
         pause_until = 0.0
         in_flight = {}
+
+        def schedule_retry(idx, usdot, rec, wait_s):
+            nonlocal retry_seq
+            retry_seq += 1
+            heapq.heappush(
+                retry_heap,
+                (time.monotonic() + max(0.0, wait_s), retry_seq,
+                 idx, usdot))
+            _pending_upsert(
+                user_id, "motus-%s" % run_db_id, source, "usdot",
+                usdot, "Retrying", _human_error_reason(rec),
+                attempts.get(idx, 0), time.time() + max(0.0, wait_s),
+                cargo_types=cargo_types, conn=write_conn)
+            stats["retrying"] = len(retry_heap)
+            stats["next_retry_at"] = time.time() + max(
+                0.0, retry_heap[0][0] - time.monotonic())
+
         with concurrent.futures.ThreadPoolExecutor(
                 max_workers=SCAN_WORKERS) as ex:
-            while pending or in_flight:
+            while pending or retry_heap or in_flight:
                 if stop.is_set():
                     break
-                if time.monotonic() >= pause_until:
-                    while (pending and len(in_flight) < SCAN_WORKERS
-                           and not stop.is_set()):
-                        idx, usdot = pending.popleft()
+                now = time.monotonic()
+                if now >= pause_until:
+                    while len(in_flight) < SCAN_WORKERS \
+                            and not stop.is_set():
+                        if retry_heap and retry_heap[0][0] <= now:
+                            _due, _seq, idx, usdot = \
+                                heapq.heappop(retry_heap)
+                            stats["retrying"] = len(retry_heap)
+                        elif pending:
+                            idx, usdot = pending.popleft()
+                        else:
+                            break
                         attempts[idx] = attempts.get(idx, 0) + 1
+                        stats["safer_calls"] += 1
                         in_flight[ex.submit(
                             _safe_check_usdot, usdot,
                             cargo_types)] = (idx, usdot)
                 if not in_flight:
-                    wait_s = max(0.0, pause_until - time.monotonic())
-                    if stop.wait(timeout=min(wait_s, 0.5)):
+                    if not pending and not retry_heap:
                         break
+                    waits = [0.5]
+                    if retry_heap:
+                        waits.append(max(
+                            0.01, retry_heap[0][0] - time.monotonic()))
+                    if pause_until > time.monotonic():
+                        waits.append(pause_until - time.monotonic())
+                    stop.wait(timeout=min(waits))
                     continue
                 done, _ = concurrent.futures.wait(
-                    in_flight, timeout=0.5,
+                    in_flight, timeout=0.25,
                     return_when=concurrent.futures.FIRST_COMPLETED)
                 for fut in done:
                     idx, usdot = in_flight.pop(fut)
@@ -2079,39 +2572,311 @@ def run_motus(user_id, run_db_id, kind, usdots, cargo_types):
                         if rec.get("cooldown_rejected"):
                             attempts[idx] = max(
                                 0, attempts.get(idx, 1) - 1)
-                            pending.appendleft((idx, usdot))
-                            pause_until = max(
-                                pause_until,
-                                time.monotonic()
-                                + _retry_pause_seconds(attempts[idx] + 1))
-                            continue
-                        if attempts.get(idx, 1) < SCAN_MAX_ATTEMPTS:
-                            if _is_rate_limited(rec):
-                                pending.appendleft((idx, usdot))
+                            wait_s = _retry_pause_seconds(
+                                attempts[idx] + 1)
+                        elif _is_rate_limited(rec):
+                            wait_s = _retry_pause_seconds(attempts[idx])
+                            cooling = 0.0
+                            try:
+                                cooling = cooldown_remaining()
+                            except Exception:
+                                cooling = 0.0
+                            if cooling > 0:
                                 pause_until = max(
                                     pause_until,
                                     time.monotonic()
-                                    + _retry_pause_seconds(attempts[idx]))
-                            else:
-                                pending.append((idx, usdot))
-                            continue
-                    _write_motus_result(user_id, run_db_id, kind,
-                                        usdot, rec)
+                                    + min(cooling, 60.0))
+                        else:
+                            wait_s = _retry_backoff_seconds(attempts[idx])
+                        schedule_retry(idx, usdot, rec, wait_s)
+                        continue
+                    try:
+                        _write_motus_result(user_id, run_db_id, kind,
+                                            usdot, rec, conn=write_conn)
+                    except Exception:
+                        write_conn.rollback()
+                        app.logger.exception(
+                            "Motus run %s: failed to write USDOT %s. "
+                            "It stays in the retry queue.",
+                            run_db_id, usdot)
+                        schedule_retry(
+                            idx, usdot,
+                            {"note": "Could not save this check"},
+                            _retry_backoff_seconds(attempts.get(idx, 1)))
             for fut in in_flight:
                 fut.cancel()
     finally:
+        status = "Stopped" if stop.is_set() else "Completed"
+        if status == "Completed":
+            stats["retrying"] = 0
+            stats["next_retry_at"] = 0.0
+        try:
+            with _DB_WRITE_LOCK:
+                write_conn.execute(
+                    "UPDATE motus_runs SET status=?, finished_at=?,"
+                    " safer_calls=?, retrying=? WHERE id=?",
+                    (status, now_str(), stats["safer_calls"],
+                     stats["retrying"], run_db_id))
+                write_conn.commit()
+        finally:
+            write_conn.close()
+        RUNNING_MOTUS.pop(user_id, None)
+        _release_scan_slot()
+        _prune_old_logs()
+        _start_auto_recheck(
+            user_id,
+            exclude_scan_id=("motus-%s" % run_db_id)
+            if stop.is_set() else None)
+
+
+
+# --- automatic recheck of waiting checks -----------------------------------
+# Old error MCs and any waiting check outside a running scan are
+# rechecked here in batches. The user never has to press Retry.
+# Census goes first for MC rows, so proven skips clear without a
+# SAFER call and matching carriers show their Census facts while
+# SAFER confirmation is pending. Failures wait longer each time
+# and stay in the queue. Nothing here becomes a final Error.
+_AUTO_RECHECK = {}   # user_id -> {"thread": Thread, "exclude": scan_id}
+_AUTO_RECHECK_LOCK = threading.Lock()
+
+
+def _queue_legacy_errors(user_id):
+    """Move old error_mcs rows into the pending queue. Returns how
+    many were moved. Safe to call on every errors page load."""
+    moved = 0
+    try:
+        cargo = selected_cargo(get_settings(user_id))
+        with _DB_WRITE_LOCK:
+            conn = store.connect()
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM error_mcs WHERE user_id=?",
+                    (user_id,)).fetchall()
+                for row in rows:
+                    reason = _human_error_reason(
+                        {"note": row["error"] or ""})
+                    conn.execute(
+                        "INSERT INTO pending_checks (user_id, scan_id,"
+                        " source, kind, identifier, status, reason,"
+                        " attempts, next_retry_at, census_json,"
+                        " cargo_types, created_at, updated_at)"
+                        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                        " ON CONFLICT(user_id, source, kind, identifier)"
+                        " DO UPDATE SET next_retry_at=0,"
+                        " updated_at=excluded.updated_at",
+                        (user_id, row["scan_id"],
+                         row["source"] or "scan", "mc",
+                         str(row["mc_number"]), "Retrying", reason, 0,
+                         0, None, json.dumps(list(cargo)),
+                         row["checked_at"] or now_str(), now_str()))
+                    moved += 1
+                if rows:
+                    conn.execute(
+                        "DELETE FROM error_mcs WHERE user_id=?",
+                        (user_id,))
+                conn.commit()
+            finally:
+                conn.close()
+    except Exception:
+        app.logger.exception("Could not queue old error MCs")
+    return moved
+
+
+def _finalize_pending_result(user_id, row, rec):
+    """SAFER finally answered a waiting check. Save the carrier when
+    qualified, log the result and clear the pending row."""
+    source = row["source"] or "scan"
+    with _DB_WRITE_LOCK:
         conn = store.connect()
         try:
-            conn.execute(
-                "UPDATE motus_runs SET status=?, finished_at=? WHERE id=?",
-                ("Stopped" if stop.is_set() else "Completed", now_str(), run_db_id))
+            _log_check(conn, user_id, row["scan_id"] or "recheck", rec)
+            if rec.get("qualified"):
+                existing = conn.execute(
+                    "SELECT id FROM carriers WHERE user_id=?"
+                    " AND mc_number=? AND source=? LIMIT 1",
+                    (user_id, rec["mc_number"], source)).fetchone()
+                vals = (row["scan_id"], rec.get("usdot_number") or "",
+                        rec.get("legal_name") or "",
+                        rec.get("dba_name") or "",
+                        rec.get("entity_type") or "",
+                        rec.get("authority_status") or "",
+                        json.dumps(rec.get("cargo_carried") or []),
+                        json.dumps(rec.get("cargo_categories") or []),
+                        rec.get("address_line1") or "",
+                        rec.get("city") or "", rec.get("state") or "",
+                        rec.get("phone") or "",
+                        rec.get("power_units") or "", now_str())
+                if existing:
+                    conn.execute(
+                        "UPDATE carriers SET scan_id=?, usdot_number=?,"
+                        " legal_name=?, dba_name=?, entity_type=?,"
+                        " authority_status=?, cargo_carried=?,"
+                        " cargo_categories=?, address_line1=?, city=?,"
+                        " state=?, phone=?, power_units=?, checked_at=?"
+                        " WHERE id=?", vals + (existing["id"],))
+                else:
+                    conn.execute(
+                        "INSERT INTO carriers (user_id, scan_id, source,"
+                        " mc_number, usdot_number, legal_name, dba_name,"
+                        " entity_type, authority_status, cargo_carried,"
+                        " cargo_categories, address_line1, city, state,"
+                        " phone, power_units, checked_at)"
+                        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (user_id, row["scan_id"], source,
+                         rec["mc_number"]) + vals[1:])
+            conn.execute("DELETE FROM pending_checks WHERE id=?",
+                         (row["id"],))
+            # An old scan counted this MC as an error. It is not one
+            # any more, so the history count comes back down.
+            if row["scan_id"]:
+                conn.execute(
+                    "UPDATE scans SET errors=MAX(0, errors-1)"
+                    " WHERE user_id=? AND scan_id=? AND errors>0",
+                    (user_id, row["scan_id"]))
             conn.commit()
         finally:
             conn.close()
-        RUNNING_MOTUS.pop(user_id, None)
-        # Same slot release + log prune as run_scan (see above).
-        _release_scan_slot()
-        _prune_old_logs()
+
+
+def _auto_recheck_loop(user_id, exclude_scan_id):
+    try:
+        while True:
+            if _demo_expired_for(user_id):
+                break
+            conn = store.connect()
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM pending_checks WHERE user_id=?"
+                    " AND (scan_id IS NULL OR scan_id<>?)"
+                    " ORDER BY next_retry_at LIMIT 250",
+                    (user_id, exclude_scan_id or "")).fetchall()
+            finally:
+                conn.close()
+            if not rows:
+                break
+            now = time.time()
+            due = [dict(r) for r in rows if r["next_retry_at"] <= now]
+            if not due:
+                wait_s = min(30.0, max(
+                    0.05, min(r["next_retry_at"] for r in rows) - now))
+                time.sleep(wait_s)
+                continue
+            # Census first for MC rows, one batch query.
+            census_rows = {}
+            mc_rows = [r for r in due if r["kind"] == "mc"]
+            if mc_rows and census_prefilter_enabled():
+                try:
+                    fetched = _fetch_census_batch_cached(
+                        [int(r["identifier"]) for r in mc_rows
+                         if str(r["identifier"]).isdigit()])
+                except Exception:
+                    fetched = None
+                if fetched:
+                    census_rows = fetched
+            to_check = []
+            for row in due:
+                try:
+                    cargo = tuple(json.loads(row["cargo_types"] or "[]")) \
+                        or selected_cargo(get_settings(user_id))
+                except (TypeError, ValueError):
+                    cargo = selected_cargo(get_settings(user_id))
+                row["_cargo"] = cargo
+                census_row = census_rows.get(str(row["identifier"]))
+                if census_row:
+                    skip = census_skip_record(
+                        row["identifier"], census_row, cargo)
+                    if skip is not None:
+                        _finalize_pending_result(user_id, row, skip)
+                        continue
+                    prov = census_provisional_record(
+                        row["identifier"], census_row, cargo)
+                    if prov is not None:
+                        _pending_upsert(
+                            user_id, row["scan_id"], row["source"],
+                            row["kind"], row["identifier"],
+                            "Waiting for SAFER",
+                            row["reason"] or _human_error_reason({}),
+                            row["attempts"], row["next_retry_at"],
+                            census_rec=prov, cargo_types=cargo)
+                to_check.append(row)
+            if not to_check:
+                continue
+            with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(SCAN_WORKERS, len(to_check))) as ex:
+                futs = {}
+                for row in to_check:
+                    if row["kind"] == "usdot":
+                        fut = ex.submit(_safe_check_usdot,
+                                        row["identifier"], row["_cargo"])
+                    else:
+                        fut = ex.submit(_safe_check_mc,
+                                        int(row["identifier"])
+                                        if str(row["identifier"]).isdigit()
+                                        else row["identifier"],
+                                        row["_cargo"])
+                    futs[fut] = row
+                for fut in concurrent.futures.as_completed(futs):
+                    row = futs[fut]
+                    rec = fut.result()
+                    if rec.get("status") == "Error":
+                        attempts = (row["attempts"] or 0) + (
+                            0 if rec.get("cooldown_rejected") else 1)
+                        wait_s = _retry_pause_seconds(
+                            max(1, attempts)) \
+                            if _is_rate_limited(rec) else \
+                            _retry_backoff_seconds(max(1, attempts))
+                        prov = None
+                        try:
+                            prov = json.loads(row["census_json"] or "null")
+                        except (TypeError, ValueError):
+                            prov = None
+                        _pending_upsert(
+                            user_id, row["scan_id"], row["source"],
+                            row["kind"], row["identifier"],
+                            "Waiting for SAFER" if prov else "Retrying",
+                            _human_error_reason(rec), attempts,
+                            time.time() + wait_s, census_rec=prov,
+                            cargo_types=row["_cargo"])
+                    else:
+                        _finalize_pending_result(user_id, row, rec)
+    except Exception:
+        app.logger.exception("Auto recheck failed for user %s", user_id)
+    finally:
+        with _AUTO_RECHECK_LOCK:
+            _AUTO_RECHECK.pop(user_id, None)
+
+
+def _start_auto_recheck(user_id, exclude_scan_id=None):
+    """Queue old errors and start the background recheck if there
+    is anything waiting. Returns True when a worker is running."""
+    _queue_legacy_errors(user_id)
+    if os.environ.get("ROAD_AUTO_RECHECK", "1").strip() == "0":
+        return False
+    with _AUTO_RECHECK_LOCK:
+        if user_id in _AUTO_RECHECK:
+            return True
+    conn = store.connect()
+    try:
+        waiting = conn.execute(
+            "SELECT COUNT(*) FROM pending_checks WHERE user_id=?"
+            " AND (scan_id IS NULL OR scan_id<>?)",
+            (user_id, exclude_scan_id or "")).fetchone()[0]
+    finally:
+        conn.close()
+    if not waiting:
+        return False
+    with _AUTO_RECHECK_LOCK:
+        if user_id in _AUTO_RECHECK:
+            return True
+        t = threading.Thread(target=_auto_recheck_loop,
+                             args=(user_id, exclude_scan_id),
+                             daemon=True)
+        _AUTO_RECHECK[user_id] = {"thread": t,
+                                  "exclude": exclude_scan_id}
+        t.start()
+    return True
+
 
 
 # ---------------------------------------------------------------- auth pages
@@ -3480,6 +4245,9 @@ def api_status():
                             "results_count": 0, "error_count": 0,
                             "not_found_count": 0, "elapsed_seconds": 0,
                             "eta_seconds": 0, "rate_per_min": 0,
+                            "retrying": 0, "provisional": 0,
+                            "census_skipped": 0, "safer_calls": 0,
+                            "next_retry_in": 0, "summary": "",
                             "recent_log": [], "status": "Idle",
                             "can_resume": False})
         scan = dict(scan)
@@ -3506,6 +4274,37 @@ def api_status():
         rate = (scan["checked"] / elapsed * 60) if elapsed > 0 else 0
         remaining = scan["total"] - scan["checked"]
         eta = int(remaining / rate * 60) if rate > 0 else 0
+        # Live counters from the running scan when there is one.
+        # After it ends the same numbers come from the scan row.
+        live = (RUNNING_SCANS.get(user["id"]) or {}).get("stats") or {}
+        retrying = live.get("retrying", scan.get("retrying") or 0)
+        provisional = live.get("provisional",
+                               scan.get("provisional") or 0)
+        census_skipped = live.get("census_skipped",
+                                  scan.get("census_skipped") or 0)
+        safer_calls = live.get("safer_calls",
+                               scan.get("safer_calls") or 0)
+        next_retry_in = 0
+        if live.get("next_retry_at"):
+            next_retry_in = max(
+                0, int(live["next_retry_at"] - time.time()))
+        skipped = max(0, scan["checked"] - scan["qualified"]
+                      - scan["not_found"])
+        summary = ""
+        if scan["status"] in ("Completed", "Stopped"):
+            mins, secs = divmod(int(elapsed or 0), 60)
+            summary = (
+                "Scan %s. %d MCs checked in %d min %d sec. "
+                "%d qualified, %d skipped, %d not found. "
+                "Census skipped %d without a SAFER call. "
+                "SAFER was called %d times."
+                % (scan["status"].lower(), scan["checked"], mins,
+                   secs, scan["qualified"], skipped,
+                   scan["not_found"], census_skipped, safer_calls))
+            if retrying:
+                summary += (" %d MCs are still waiting to retry. "
+                            "Press Resume Scan and they will be "
+                            "checked again." % retrying)
         return jsonify({
             "running": user["id"] in RUNNING_SCANS,
             "current": scan["checked"], "total": scan["total"],
@@ -3514,6 +4313,10 @@ def api_status():
             "not_found_count": scan["not_found"],
             "elapsed_seconds": elapsed, "eta_seconds": eta,
             "rate_per_min": round(rate, 1),
+            "retrying": retrying, "provisional": provisional,
+            "census_skipped": census_skipped,
+            "safer_calls": safer_calls,
+            "next_retry_in": next_retry_in, "summary": summary,
             "start_mc": scan["start_mc"], "end_mc": scan["end_mc"],
             "status": scan["status"],
             "can_resume": scan["status"] in ("Paused", "Stopped"),
@@ -4386,24 +5189,43 @@ def history():
 @app.route("/errors")
 @login_required
 def errors_page():
+    """Waiting checks. Opening this page queues any old error MCs
+    and starts the background recheck, so nobody has to press
+    Retry. Each row shows the reason in plain words, how many
+    tries it has had, and when the next try is due."""
     user = current_user()
+    _start_auto_recheck(user["id"])
     conn = store.connect()
     try:
-        # Paginated (PAGE_SIZE per page, ?page=). Clear-all still
-        # clears every error MC for the user, not just this page.
         total = conn.execute(
-            "SELECT COUNT(*) FROM error_mcs WHERE user_id=?",
+            "SELECT COUNT(*) FROM pending_checks WHERE user_id=?",
             (user["id"],)).fetchone()[0]
         pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
         page = min(_page_number(request.args), pages)
         off = (page - 1) * PAGE_SIZE
         rows = conn.execute(
-            "SELECT * FROM error_mcs WHERE user_id=? ORDER BY id DESC"
-            " LIMIT ? OFFSET ?", (user["id"], PAGE_SIZE, off)).fetchall()
+            "SELECT * FROM pending_checks WHERE user_id=?"
+            " ORDER BY id DESC LIMIT ? OFFSET ?",
+            (user["id"], PAGE_SIZE, off)).fetchall()
         prev_url, next_url = _page_links("errors_page", request.args,
                                          page, pages)
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["mc_number"] = d["identifier"]
+            d["error"] = d["reason"] or ""
+            d["checked_at"] = d["updated_at"]
+            d["next_retry_in"] = max(
+                0, int((d["next_retry_at"] or 0) - time.time()))
+            census = None
+            try:
+                census = json.loads(d["census_json"] or "null")
+            except (TypeError, ValueError):
+                census = None
+            d["census"] = census
+            out.append(d)
         return render_template("errors.html", user=user,
-                               rows=[dict(r) for r in rows], total=total,
+                               rows=out, total=total,
                                page=page, pages=pages,
                                prev_url=prev_url, next_url=next_url)
     finally:
@@ -4413,15 +5235,18 @@ def errors_page():
 @app.route("/errors/clear", methods=["POST"])
 @login_required
 def clear_errors():
-    """Clear all Error MCs for this user at once."""
+    """Clear every waiting check for this user at once."""
     user = current_user()
     conn = store.connect()
     try:
-        cur = conn.execute("DELETE FROM error_mcs WHERE user_id=?",
-                           (user["id"],))
+        cur = conn.execute(
+            "DELETE FROM pending_checks WHERE user_id=?",
+            (user["id"],))
+        conn.execute("DELETE FROM error_mcs WHERE user_id=?",
+                     (user["id"],))
         conn.commit()
-        flash("Cleared %d error MC%s." % (cur.rowcount,
-                                          "" if cur.rowcount == 1 else "s"))
+        flash("Cleared %d waiting check%s." % (
+            cur.rowcount, "" if cur.rowcount == 1 else "s"))
     finally:
         conn.close()
     return redirect(url_for("errors_page"))
@@ -4430,68 +5255,34 @@ def clear_errors():
 @app.route("/errors/<int:eid>/retry", methods=["POST"])
 @login_required
 def retry_error(eid):
+    """Try this waiting check right now instead of at its next
+    scheduled time. The background recheck does the work."""
     user = current_user()
-    settings = get_settings(user["id"])
     conn = store.connect()
     try:
-        row = conn.execute("SELECT * FROM error_mcs WHERE id=? AND user_id=?",
-                           (eid, user["id"])).fetchone()
+        row = conn.execute(
+            "SELECT * FROM pending_checks WHERE id=? AND user_id=?",
+            (eid, user["id"])).fetchone()
         if not row:
-            abort(404)
-        rec = check_mc(row["mc_number"], selected_cargo(settings),
-                       direct_first=True)
-        conn.execute("DELETE FROM error_mcs WHERE id=?", (eid,))
-        if rec["qualified"]:
-            # Upsert, same as _write_scan_result (user+MC+source).
-            existing = conn.execute(
-                "SELECT id FROM carriers WHERE user_id=? AND mc_number=?"
-                " AND source=? LIMIT 1",
-                (user["id"], rec["mc_number"], row["source"])).fetchone()
-            vals = (row["scan_id"], rec.get("usdot_number") or "",
-                    rec.get("legal_name") or "", rec.get("dba_name") or "",
-                    rec.get("entity_type") or "",
-                    rec.get("authority_status") or "",
-                    json.dumps(rec.get("cargo_carried") or []),
-                    json.dumps(rec.get("cargo_categories") or []),
-                    rec.get("address_line1") or "", rec.get("city") or "",
-                    rec.get("state") or "", rec.get("phone") or "",
-                    rec.get("power_units") or "", now_str())
-            if existing:
-                conn.execute(
-                    "UPDATE carriers SET scan_id=?, usdot_number=?,"
-                    " legal_name=?, dba_name=?, entity_type=?,"
-                    " authority_status=?, cargo_carried=?,"
-                    " cargo_categories=?, address_line1=?, city=?,"
-                    " state=?, phone=?, power_units=?, checked_at=?"
-                    " WHERE id=?", vals + (existing["id"],))
-            else:
-                conn.execute(
-                    "INSERT INTO carriers (user_id, scan_id, source, mc_number,"
-                    " usdot_number, legal_name, dba_name, entity_type, authority_status,"
-                    " cargo_carried, cargo_categories, address_line1, city, state, phone,"
-                    " power_units, checked_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (user["id"], row["scan_id"], row["source"], rec["mc_number"]) + vals[1:])
-            flash("MC-%s is qualified now. Moved to Qualified Carriers."
-                  % row["mc_number"])
-        elif rec["status"] == "Error":
-            conn.execute(
-                "INSERT INTO error_mcs (user_id, scan_id, source, mc_number, error,"
-                " checked_at) VALUES (?,?,?,?,?,?)",
-                (user["id"], row["scan_id"], row["source"], row["mc_number"],
-                 rec.get("note") or "Fetch error", now_str()))
-            flash("MC-%s still has an error. Kept in Error MCs."
-                  % row["mc_number"])
-        else:
-            # Not Found or a Skip: the retry found no live carrier to
-            # keep, so the row is gone. Say so instead of deleting it
-            # silently.
-            flash("MC-%s: %s. Removed from Error MCs."
-                  % (row["mc_number"],
-                     rec.get("note") or rec.get("status") or "No SAFER record"))
+            # An old error row that has not been queued yet.
+            _queue_legacy_errors(user["id"])
+            row = conn.execute(
+                "SELECT * FROM pending_checks WHERE user_id=?"
+                " ORDER BY id LIMIT 1", (user["id"],)).fetchone()
+            if not row:
+                abort(404)
+        conn.execute(
+            "UPDATE pending_checks SET next_retry_at=0 WHERE id=?",
+            (row["id"],))
         conn.commit()
+        label = row["identifier"]
     finally:
         conn.close()
+    _start_auto_recheck(user["id"])
+    flash("MC-%s is being checked again now. It will leave this "
+          "list as soon as SAFER answers." % label)
     return redirect(url_for("errors_page"))
+
 
 
 def _daily_chart_svg(daily):

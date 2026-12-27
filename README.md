@@ -48,7 +48,7 @@ Branded **RoadxSolution-mcsearch** everywhere. Not "Truck Services Solutions"
   and AUTHORIZED in a later check, from this app's own check history.
 - **Saved MCs** (starred), **Notes** (MC, title, text, tags, priority,
   reminder date), **Pickup Lines** (category chips + copy), **Scan History**,
-  **Error MCs** with retry, **Reports** (totals, qualification rate, cargo
+  **Waiting Checks** with automatic retry, **Reports** (totals, qualification rate, cargo
   tallies, top states, 14-day activity), **Settings** (scanner defaults,
   cargo types, theme, notifications, export data, delete account), **About**.
 
@@ -85,18 +85,30 @@ location), `ROAD_ADMIN_EMAIL` / `ROAD_ADMIN_PASSWORD` (seed the admin
 account), `SESSION_COOKIE_SECURE` (`1` by default; set to `0` only for
 plain-HTTP local testing), `ROAD_SOCRATA_APP_TOKEN` (free Socrata token. Raises the owner-name lookup limit).
 
-Scan speed: a Census pre-filter runs first. Batches of 250 MCs are
+Scan speed: a Census pre-filter runs first, pipelined in parallel
+batches ahead of the SAFER workers (`ROAD_CENSUS_PARALLEL`, default
+3 with a Socrata token and 2 without). Batches of 250 MCs are
 looked up in the FMCSA Company Census File (Socrata `az4n-8mr2`) in
 one query, MCs census proves cannot qualify (inactive record/authority,
 cargo or fleet mismatch) are skipped without a SAFER call, and only
-candidates are SAFER-verified (Qualified always needs SAFER). Any
+candidates are SAFER-verified (Qualified always needs SAFER). Census
+rows are cached in the database for `ROAD_CENSUS_CACHE_TTL` seconds
+(default 6 hours), so a repeat scan does not ask Socrata again. Any
 census failure/429 falls back to pure SAFER and backs census off for
 `ROAD_CENSUS_COOLDOWN` seconds (default 600). Tune with
 `ROAD_CENSUS_BATCH` (default 250) or disable with
 `ROAD_CENSUS_PREFILTER=0`. Set `ROAD_SOCRATA_APP_TOKEN` (free app token
 from data.transportation.gov). Anonymous Socrata throttles hard.
 Repeat scans reuse found SAFER records for `ROAD_SCAN_CACHE_TTL`
-seconds (default 600; `0` = always live).
+seconds (default 600; `0` = always live). The pause after each
+SAFER check adapts on its own. It shrinks while SAFER answers
+cleanly and jumps back up on a block, a server error or a stall
+(`ROAD_SAFER_DELAY_MIN`/`_MAX` bound it, `ROAD_SAFER_ADAPTIVE_DELAY=0`
+turns it off). A scan check that runs past `ROAD_SAFER_HEDGE_AFTER`
+seconds (default 4) is raced against the next egress IP and the
+first clean answer wins. `ROAD_SAFER_HEDGE=0` turns hedging off.
+Hedging costs an extra SAFER request for that MC, so it only
+starts when an attempt is already slow.
 Checks then run in a sliding window (workers adapt to the number of
 egress IPs, 10-20; `ROAD_SCAN_WORKERS` overrides; a finished check is
 replaced immediately) over pooled connections. SAFER rate-limits/blocks a single egress IP
@@ -105,10 +117,17 @@ proxies (`ROAD_PROXIES`, comma-separated `http://host:port`, your own
 or a paid service; `ROAD_NO_PROXY=1` disables) -> direct -> relays.
 A 403/429 cools that one IP down (exponential, capped;
 `ROAD_SAFER_COOLDOWN_BASE`/`_MAX` to tune) and the fetch rotates to
-the next IP; when every IP is cooling, the scan pauses and retries
-those MCs after the cooldown instead of recording them as Errors
-(`ROAD_SCAN_MAX_ATTEMPTS`, default 5, before a final Error). Stopping
-and resuming never skips an MC (`current_mc` is a contiguous
+the next IP. A check that fails for any reason never becomes a
+final Error. The MC waits in the retry queue with a growing wait
+(30s, 1m, 2m, then 5m; `ROAD_SCAN_RETRY_BASE`/`_CAP` tune it), the
+rest of the scan carries on, and it is tried again until SAFER
+answers or the user presses Stop. While it waits, matching Census
+facts show as provisional, clearly not Qualified, and the reason
+shows in plain words on the dashboard and the Waiting Checks page.
+Not Found is a final answer and is never retried. Old error MCs
+are rechecked automatically in the background, in batches, when
+the Waiting Checks page opens or a scan finishes. Stopping and
+resuming never skips an MC (`current_mc` is a contiguous
 watermark; a few finished MCs may be re-checked).
 
 ### Multiple SAFER relays (extra IPs, free)

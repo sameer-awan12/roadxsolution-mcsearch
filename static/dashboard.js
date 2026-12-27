@@ -14,7 +14,7 @@ function esc(v) { return String(v == null ? '' : v).replace(/&/g, '&amp;').repla
 function pill(status) {
   if (status === 'Qualified') return '<span class="pill green">Qualified</span>';
   if (status === 'Not Found') return '<span class="pill red">Not Found</span>';
-  if (status === 'Error') return '<span class="pill red">Error</span>';
+  if (status === 'Waiting for SAFER') return '<span class="pill yellow">Waiting for SAFER</span>';
   return '<span class="pill yellow">' + esc(status) + '</span>';
 }
 async function poll() {
@@ -30,11 +30,20 @@ async function poll() {
       var d = await r.json();
       document.getElementById('st-checked').textContent = d.current + (d.total ? ' / ' + d.total : '');
       document.getElementById('st-qualified').textContent = d.results_count;
-      document.getElementById('st-errors').textContent = d.error_count;
+      document.getElementById('st-retrying').textContent = d.retrying || 0;
       document.getElementById('st-notfound').textContent = d.not_found_count;
       document.getElementById('st-elapsed').textContent = fmt(d.elapsed_seconds);
       document.getElementById('st-eta').textContent = d.running ? fmt(d.eta_seconds) : '--:--';
       document.getElementById('st-speed').textContent = d.rate_per_min + '/min';
+      var detail = [];
+      if (d.census_skipped) detail.push('Census skipped ' + d.census_skipped + ' MCs without a SAFER call');
+      if (d.safer_calls) detail.push('SAFER calls so far: ' + d.safer_calls);
+      if (d.provisional) detail.push(d.provisional + ' found in Census, waiting for SAFER to confirm');
+      if (d.retrying) detail.push(d.retrying + ' waiting to retry' + (d.next_retry_in ? ', next try in ' + d.next_retry_in + ' sec' : ''));
+      document.getElementById('scan-detail').textContent = detail.join('. ') + (detail.length ? '.' : '');
+      var summaryEl = document.getElementById('scan-summary');
+      if (d.summary) { summaryEl.textContent = d.summary; summaryEl.classList.remove('hidden'); }
+      else summaryEl.classList.add('hidden');
       var pct = d.total ? Math.round(d.current / d.total * 100) : 0;
       document.getElementById('bar').style.width = pct + '%';
       if (d.status === 'Paused' || d.status === 'Stopped') {

@@ -69,7 +69,11 @@ CREATE TABLE IF NOT EXISTS scans (
     finished_at TEXT,
     duration_seconds INTEGER DEFAULT 0,
     min_pu INTEGER,
-    max_pu INTEGER
+    max_pu INTEGER,
+    census_skipped INTEGER NOT NULL DEFAULT 0,
+    safer_calls INTEGER NOT NULL DEFAULT 0,
+    provisional INTEGER NOT NULL DEFAULT 0,
+    retrying INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS carriers (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -152,7 +156,43 @@ CREATE TABLE IF NOT EXISTS motus_runs (
     errors INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'running',
     created_at TEXT NOT NULL,
-    finished_at TEXT
+    finished_at TEXT,
+    safer_calls INTEGER NOT NULL DEFAULT 0,
+    retrying INTEGER NOT NULL DEFAULT 0
+);
+-- Checks that could not finish yet. A scan MC that SAFER cannot
+-- answer right now waits here with the reason and the next retry
+-- time instead of becoming a final Error. Provisional rows carry
+-- the Census facts found so far. The row is deleted when SAFER
+-- finally answers. Old error_mcs rows are moved here and rechecked
+-- automatically.
+CREATE TABLE IF NOT EXISTS pending_checks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    scan_id TEXT,
+    source TEXT NOT NULL DEFAULT 'scan',
+    kind TEXT NOT NULL DEFAULT 'mc',
+    identifier TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'Retrying',
+    reason TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_retry_at REAL NOT NULL DEFAULT 0,
+    census_json TEXT,
+    cargo_types TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(user_id, source, kind, identifier)
+);
+CREATE INDEX IF NOT EXISTS idx_pending_user_due
+    ON pending_checks(user_id, next_retry_at);
+-- Census rows cached for a few hours so a repeat scan does not ask
+-- Socrata for the same MCs again. row_json NULL means Census had
+-- no row for that MC when last asked. Public data, shared by all
+-- users, pruned by age on write.
+CREATE TABLE IF NOT EXISTS census_cache (
+    mc_number TEXT PRIMARY KEY,
+    row_json TEXT,
+    fetched_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS settings (
     user_id INTEGER PRIMARY KEY,
@@ -345,6 +385,23 @@ def init_db():
                              "WHERE code IS NOT NULL")
             except sqlite3.Error:
                 pass
+        # Migration: scan progress counters, pending retry queue and
+        # census cache (error MC elimination batch). New tables come
+        # from SCHEMA above. Only the extra columns need adding to
+        # databases that already exist.
+        for table, col in (("scans", "census_skipped"),
+                           ("scans", "safer_calls"),
+                           ("scans", "provisional"),
+                           ("scans", "retrying"),
+                           ("motus_runs", "safer_calls"),
+                           ("motus_runs", "retrying")):
+            cols = [r[1] for r in conn.execute(
+                "PRAGMA table_info(%s)" % table).fetchall()]
+            if col not in cols:
+                conn.execute(
+                    "ALTER TABLE %s ADD COLUMN %s"
+                    " INTEGER NOT NULL DEFAULT 0" % (table, col))
         conn.commit()
+
     finally:
         conn.close()

@@ -58,13 +58,15 @@
 <div class="grid cols-7 mb-18">
   <div class="stat"><div class="label">Checked</div><div class="value" id="st-checked">0</div></div>
   <div class="stat"><div class="label">Qualified</div><div class="value green" id="st-qualified">0</div></div>
-  <div class="stat"><div class="label">Errors</div><div class="value red" id="st-errors">0</div></div>
+  <div class="stat"><div class="label">Retrying</div><div class="value red" id="st-retrying">0</div></div>
   <div class="stat"><div class="label">Not Found</div><div class="value" id="st-notfound">0</div></div>
   <div class="stat"><div class="label">Elapsed</div><div class="value" id="st-elapsed">00:00</div></div>
   <div class="stat"><div class="label">Time Left</div><div class="value" id="st-eta">--:--</div></div>
   <div class="stat"><div class="label">Speed</div><div class="value orange" id="st-speed">0/min</div></div>
 </div>
-<p class="muted legend-note">Qualified means authorised with matching cargo. Call these ones. Not Found means SAFER has no record for that MC. Error means the check failed. Try again later.</p>
+<p class="muted legend-note">Qualified means authorised with matching cargo. Call these ones. Not Found means SAFER has no record for that MC. Retrying means SAFER could not answer yet. Those MCs stay in the queue and we keep trying until SAFER answers or you press Stop.</p>
+<p class="muted" id="scan-detail"></p>
+<p class="notice hidden" id="scan-summary"></p>
 
 <div class="card">
   <h2>Live Log (latest 25)</h2>
@@ -89,7 +91,7 @@
   <a class="btn secondary small" href="{{ url_for('dashboard', pickup=pickup_next) }}">Get Another Line</a>
   <a class="btn secondary small" href="{{ url_for('pickup_lines') }}">All Pickup Lines</a>
 </div>
-<script src="{{ url_for('static', filename='pickup_line.js', v='20261228') }}"></script>
+<script src="{{ url_for('static', filename='pickup_line.js', v='20261229') }}"></script>
 
-<script src="{{ url_for('static', filename='dashboard.js', v='20261228') }}"></script>
+<script src="{{ url_for('static', filename='dashboard.js', v='20261229') }}"></script>
 {% endblock %}
