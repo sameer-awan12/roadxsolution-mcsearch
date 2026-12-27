@@ -279,6 +279,22 @@ def _invite_valid(submitted):
     return hmac.compare_digest(str(submitted or ""), expected)
 
 
+def _contact_form_endpoint():
+    """Formspree endpoint for the public contact form.
+
+    The live form is "RoadxSolutions MC Search Contact" on Zack's
+    Formspree account, sending to roadxsolutions@gmail.com.
+    ROAD_CONTACT_FORM_ENDPOINT on Render can override it. Only a
+    real Formspree endpoint is accepted, anything else falls back
+    to the live form instead of posting visitor details elsewhere.
+    """
+    endpoint = (os.environ.get("ROAD_CONTACT_FORM_ENDPOINT")
+                or "").strip()
+    if re.fullmatch(r"https://formspree\.io/f/[A-Za-z0-9_-]+", endpoint):
+        return endpoint
+    return "https://formspree.io/f/xoewybap"
+
+
 def _demo_daily_scan_used(user_id):
     """MCs a Demo user has started scanning today (sum of `total` on
     scans whose started_at is today, local server date)."""
@@ -995,7 +1011,8 @@ def _inject_csrf():
         saved_theme = ""
     return {"csrf_token": _csrf_token, "saved_theme": saved_theme,
             "email_auth_enabled": _email_auth_enabled(),
-            "invite_required": _invite_required()}
+            "invite_required": _invite_required(),
+            "contact_form_endpoint": _contact_form_endpoint()}
 
 
 @app.before_request
@@ -1074,7 +1091,8 @@ def _security_headers(resp):
         "default-src 'self'; script-src 'self'; "
         "style-src 'self'; img-src 'self' data:; "
         "font-src 'self'; frame-ancestors 'none'; base-uri 'self'; "
-        "form-action 'self'")
+        "connect-src 'self' https://formspree.io; "
+        "form-action 'self' https://formspree.io")
     # Static assets: versioned CSS/JS (?v=.. in templates. Bump the
     # version when they change) cache forever; unversioned files
     # (logo) keep a short max-age so a deploy is not served stale.
