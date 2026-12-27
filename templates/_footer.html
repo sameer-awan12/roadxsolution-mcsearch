@@ -2,8 +2,8 @@
   <div class="footer-inner">
     <div class="footer-col footer-brand">
       <span class="footer-logo-row">
-        <img class="footer-logo logo-light" src="{{ url_for('static', filename='roadx-logo-light.png', v='20261235') }}" alt="">
-        <img class="footer-logo logo-dark" src="{{ url_for('static', filename='roadx-logo-dark.png', v='20261235') }}" alt="" aria-hidden="true">
+        <img class="footer-logo logo-light" src="{{ url_for('static', filename='roadx-logo-light.png', v='20261236') }}" alt="">
+        <img class="footer-logo logo-dark" src="{{ url_for('static', filename='roadx-logo-dark.png', v='20261236') }}" alt="" aria-hidden="true">
         <span class="footer-brand-name">RoadxSolutions</span>
       </span>
       <span class="footer-tag">SMART DISPATCH. STRONGER PROFITS.</span>
@@ -13,11 +13,12 @@
       <span class="footer-label">Contact the owner</span>
       {% set contact_social = true %}
       {% include "_contact_icons.html" %}
+      <button class="btn secondary footer-contact-btn" type="button" data-contact-open aria-haspopup="dialog">Contact RoadxSolutions</button>
     </div>
     <nav class="footer-col footer-links" aria-label="Footer">
       <span class="footer-label">Quick links</span>
       <a href="{{ url_for('carrier_search') }}">Carrier Search</a>
-      <a href="{{ url_for('carrier_search', _anchor='contact') }}">Contact Form</a>
+      <a href="#contact" data-contact-open aria-haspopup="dialog">Contact Form</a>
       <a href="{{ url_for('dashboard') }}">MC Scanner{% if not user %} <span class="footer-gated">Login required</span>{% endif %}</a>
       <a href="{{ url_for('qualified') }}">Qualified Carriers{% if not user %} <span class="footer-gated">Login required</span>{% endif %}</a>
       <a href="{{ url_for('cargo_guide') }}">Cargo Type Guide{% if not user %} <span class="footer-gated">Login required</span>{% endif %}</a>
@@ -30,3 +31,4 @@
     <span class="footer-copy">&copy; 2026 All Rights Reserved by RoadxSolutions</span>
   </div>
 </footer>
+{% include "_contact_form.html" %}

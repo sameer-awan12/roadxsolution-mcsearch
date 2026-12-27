@@ -1,9 +1,42 @@
 "use strict";
 (function () {
+  var modal = document.querySelector(".contact-modal");
   var form = document.querySelector(".contact-form");
-  if (!form) return;
+  if (!modal || !form) return;
   var status = form.querySelector(".contact-status");
   var button = form.querySelector(".contact-submit");
+  var lastOpener = null;
+
+  function open(opener) {
+    lastOpener = opener || null;
+    modal.hidden = false;
+    document.body.classList.add("contact-modal-open");
+    var first = form.elements.name;
+    if (first) first.focus();
+  }
+
+  function close() {
+    modal.hidden = true;
+    document.body.classList.remove("contact-modal-open");
+    if (window.location.hash === "#contact") {
+      history.replaceState(null, "", window.location.pathname + window.location.search);
+    }
+    if (lastOpener) lastOpener.focus();
+  }
+
+  document.querySelectorAll("[data-contact-open]").forEach(function (el) {
+    el.addEventListener("click", function (event) {
+      event.preventDefault();
+      open(el);
+    });
+  });
+  modal.querySelectorAll("[data-contact-close]").forEach(function (el) {
+    el.addEventListener("click", close);
+  });
+  document.addEventListener("keydown", function (event) {
+    if (event.key === "Escape" && !modal.hidden) close();
+  });
+  if (window.location.hash === "#contact") open(null);
 
   function show(message, ok) {
     status.textContent = message;
