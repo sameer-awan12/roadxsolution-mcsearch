@@ -102,13 +102,14 @@
       <span>RoadxSolutions</span>
     </a>
     <nav class="public-nav" aria-label="Main">
-      {# Never repeat the page that is already open. The brand logo is
-         the Carrier Search home link, the login page only offers the
-         other tab, and other public pages offer both ways in. #}
-      {% if request.endpoint != 'carrier_search' %}
+      {# First run setup: no other page is open yet, so the header
+         offers no links that would only bounce back here. #}
+      {% if request.endpoint == 'setup' %}
+      {% elif request.endpoint != 'carrier_search' %}
       <a href="{{ url_for('carrier_search') }}">Carrier Search</a>
       {% endif %}
-      {% if request.endpoint == 'login' %}
+      {% if request.endpoint == 'setup' %}
+      {% elif request.endpoint == 'login' %}
         {% if request.args.get('tab') == 'signup' %}
         <a id="header-auth-link" href="{{ url_for('login') }}">Log In</a>
         {% else %}

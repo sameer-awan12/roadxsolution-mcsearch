@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}Create Admin Account{% endblock %}
+{% block auth %}
+<div class="auth-wrap">
+  <div class="auth-card">
+    <img class="auth-logo logo-light" src="{{ url_for('static', filename='roadx-logo-light.png', v='20261236') }}" alt="RoadxSolutions">
+    <img class="auth-logo logo-dark" src="{{ url_for('static', filename='roadx-logo-dark.png', v='20261236') }}" alt="" aria-hidden="true">
+    <p class="text-center"><b>Create Admin Account</b></p>
+    <p class="muted text-center">This is the first setup. Create the owner account for this site. You will sign in with this email and password from now on.</p>
+    {% if error %}<div class="alert">{{ error }}</div>{% endif %}
+    <form method="post" action="{{ url_for('setup') }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <label>Email</label>
+      <input type="email" name="email" placeholder="you@example.com" value="{{ email }}" required autocomplete="email">
+      <label>Password</label>
+      <div class="pw-wrap">
+        <input type="password" name="password" placeholder="At least 8 characters" required minlength="8" autocomplete="new-password">
+        <button class="pw-toggle" type="button" aria-label="Show password">Show</button>
+      </div>
+      <label>Confirm password</label>
+      <div class="pw-wrap">
+        <input type="password" name="confirm_password" placeholder="Type the password again" required minlength="8" autocomplete="new-password">
+        <button class="pw-toggle" type="button" aria-label="Show password">Show</button>
+      </div>
+      <div class="mt-16"><button class="btn w-full" type="submit">Create Admin Account</button></div>
+    </form>
+    <p class="muted text-center mt-12">Keep this password safe and note it down. This setup page closes as soon as the admin account is created.</p>
+  </div>
+</div>
+<script src="{{ url_for('static', filename='login.js', v='20261236') }}"></script>
+{% endblock %}

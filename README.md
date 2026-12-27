@@ -13,9 +13,11 @@ Branded **RoadxSolution-mcsearch** everywhere. Not "Truck Services Solutions"
 
 - **Sign Up / Log In**. Email + username + password (hashed with Werkzeug,
   never stored plain; minimum 8 characters). Signup is open, but it never
-  creates an admin: the admin account is seeded from the
-  `ROAD_ADMIN_EMAIL` / `ROAD_ADMIN_PASSWORD` environment variables at
-  startup (see "Security" below). Sessions via Flask session cookie
+  creates an admin. On a fresh database with no admin, the site opens
+  the first run setup page and the owner creates the admin account
+  there. The admin can also be seeded from the `ROAD_ADMIN_EMAIL` /
+  `ROAD_ADMIN_PASSWORD` environment variables at startup, and then
+  the setup page never appears (see "Security" below). Sessions via Flask session cookie
   (HttpOnly, Secure, SameSite=Lax); changing a password signs out every
   other session, and logging out signs out every device.
 - **Forgot password**. User requests a reset and gets a one-time code.
@@ -84,10 +86,13 @@ only and sessions will not survive a restart), `ROAD_DB_PATH` (SQLite file
 location), `ROAD_ADMIN_EMAIL` / `ROAD_ADMIN_PASSWORD` (seed the admin
 account), `SESSION_COOKIE_SECURE` (`1` by default; set to `0` only for
 plain-HTTP local testing), `ROAD_SOCRATA_APP_TOKEN` (free Socrata token. Raises the census and
-owner-name lookup limit), `RESEND_API_KEY` + `RESEND_FROM` (send login
-and signup codes through the Resend HTTPS API. Render free blocks
-outbound SMTP, so this is the working email path there. RESEND_FROM
-must be on a domain verified in Resend), `SENTRY_DSN` (report
+owner-name lookup limit), `BREVO_API_KEY` + `BREVO_FROM` (send login,
+signup and password reset codes through the Brevo HTTPS API. Render
+free blocks outbound SMTP, so an HTTPS API is the working email path
+there. BREVO_FROM must be a verified sender or domain in Brevo, as a
+plain address or "Name <address>"), `RESEND_API_KEY` + `RESEND_FROM`
+(the same codes through the Resend HTTPS API, tried after Brevo.
+RESEND_FROM must be on a domain verified in Resend), `SENTRY_DSN` (report
 unexpected errors to Sentry. Unset means nothing is sent),
 `ROAD_SAFER_MAX_CONCURRENT` (global cap on scan, bulk and recheck
 SAFER checks running at once, default 20).
@@ -194,10 +199,13 @@ get 403. See the header comment in `cloudflare-worker.js`.
 Fixed 2026-11-21 (audit: `SECURITY_AUDIT.md`, 21 findings. All 21
 addressed; re-audit after any big change):
 
-- **Admin takeover (C1):** the admin account is seeded from
-  `ROAD_ADMIN_EMAIL` / `ROAD_ADMIN_PASSWORD` at startup when the database
-  has no admin; it is never overwritten, and signup never creates an
-  admin. So a SQLite wipe on restart cannot hand the admin to a stranger.
+- **Admin takeover (C1):** while the database has no admin, every page
+  goes to the first run setup page and whoever completes it becomes
+  the admin, so finish setup straight after a database reset. The
+  admin can instead be seeded from `ROAD_ADMIN_EMAIL` /
+  `ROAD_ADMIN_PASSWORD` at startup, and then setup never appears. The
+  admin is never overwritten, signup never creates an admin, and the
+  setup page closes for good once an admin exists.
 - **Secret key (H4):** no hardcoded fallback. If `SECRET_KEY` is unset a
   random key is generated for that process only (with a loud warning).
 - **Rate limits (H1/H2/H3/H5):** login 5/min + 20/hour per IP; reset-code

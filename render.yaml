@@ -33,5 +33,12 @@ services:
       # signup stays open (Demo daily quotas still apply).
       - key: ROAD_SIGNUP_INVITE_CODE
         sync: false
+      # Login, signup and password reset codes by email. Set both in
+      # the dashboard. BREVO_FROM must be a verified sender or domain
+      # in Brevo. Never commit the key here.
+      - key: BREVO_API_KEY
+        sync: false
+      - key: BREVO_FROM
+        sync: false
       - key: PYTHON_VERSION
         value: 3.12.0

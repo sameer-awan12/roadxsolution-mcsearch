@@ -795,17 +795,70 @@ def _smtp_config():
             "password": password, "from": sender}
 
 
+def _brevo_sender():
+    """(api_key, sender_email, sender_name) from BREVO_API_KEY /
+    BREVO_FROM, or None when Brevo is not configured. BREVO_FROM may
+    be a plain address or "Name <address>". The sender must be a
+    verified sender or domain in Brevo. The key is only ever read
+    from the environment, never written in code."""
+    api_key = (os.environ.get("BREVO_API_KEY") or "").strip()
+    brevo_from = (os.environ.get("BREVO_FROM") or "").strip()
+    if not api_key or not brevo_from:
+        return None
+    match = re.match(r"^(.*?)\s*<([^<>\s]+@[^<>\s]+)>$", brevo_from)
+    if match:
+        name = match.group(1).strip().strip('"') or "RoadxSolutions"
+        return (api_key, match.group(2).strip(), name)
+    if re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", brevo_from):
+        return (api_key, brevo_from, "RoadxSolutions")
+    return None
+
+
+def _code_email_configured():
+    """True when any code email path is configured: Brevo, Resend
+    or SMTP. Used to decide whether a password reset code can be
+    emailed straight to the user."""
+    if _brevo_sender():
+        return True
+    if (os.environ.get("RESEND_API_KEY") or "").strip() and \
+            (os.environ.get("RESEND_FROM") or "").strip():
+        return True
+    return _smtp_config() is not None
+
+
 def _send_code_email(to_email, subject, body, not_configured,
                      fail_message):
     """Send one code email. Returns (True, None) or (False, message).
 
     Render free blocks outbound SMTP ports, so Gmail SMTP cannot
-    send from Render even with the right password. When
-    RESEND_API_KEY and RESEND_FROM are set, the code goes through
-    the Resend HTTPS API instead. RESEND_FROM must be an address on
-    a domain verified in Resend. Without those two values the old
-    SMTP path is used exactly as before. The code is never logged.
+    send from Render even with the right password. The code goes
+    through the first configured HTTPS API instead: Brevo when
+    BREVO_API_KEY and BREVO_FROM are set, then Resend when
+    RESEND_API_KEY and RESEND_FROM are set. The sender must be
+    verified in that service. When neither API is configured the
+    old SMTP path is used exactly as before. If a configured API
+    fails, the next configured path is tried, so one broken key
+    does not stop the codes. The code is never logged.
     """
+    brevo = _brevo_sender()
+    if brevo:
+        api_key, sender_email, sender_name = brevo
+        payload = json.dumps({
+            "sender": {"email": sender_email, "name": sender_name},
+            "to": [{"email": to_email}],
+            "subject": subject, "textContent": body}).encode()
+        req = urllib.request.Request(
+            "https://api.brevo.com/v3/smtp/email", data=payload,
+            method="POST",
+            headers={"api-key": api_key,
+                     "Content-Type": "application/json",
+                     "Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                if 200 <= resp.status < 300:
+                    return (True, None)
+        except Exception:
+            pass
     api_key = (os.environ.get("RESEND_API_KEY") or "").strip()
     resend_from = (os.environ.get("RESEND_FROM") or "").strip()
     if api_key and resend_from:
@@ -823,9 +876,12 @@ def _send_code_email(to_email, subject, body, not_configured,
                     return (True, None)
         except Exception:
             pass
-        return (False, fail_message)
+        if brevo:
+            return (False, fail_message)
     cfg = _smtp_config()
     if cfg is None:
+        if brevo or (api_key and resend_from):
+            return (False, fail_message)
         return (False, not_configured)
     msg = EmailMessage()
     msg["Subject"] = subject
@@ -866,6 +922,20 @@ def _send_login_otp_email(to_email, code):
         OTP_NOT_CONFIGURED_MESSAGE,
         "Could not send the login code right now. Try again "
         "later, or sign in with your password.")
+
+
+def _send_reset_code_email(to_email, code):
+    """Send the 6-digit password reset code. Same Brevo, Resend,
+    SMTP path as the login and signup codes."""
+    return _send_code_email(
+        to_email, "Your RoadxSolutions password reset code",
+        "Your RoadxSolutions password reset code is: %s\n\n"
+        "Enter it on the Reset Password page with your new password. "
+        "It expires in 15 minutes and can be used once. "
+        "If you did not request this code, ignore this email.\n"
+        % code,
+        SIGNUP_VERIFY_NOT_CONFIGURED_MESSAGE,
+        "Could not send the reset code right now. Try again later.")
 
 
 def _send_signup_verify_email(to_email, code):
@@ -1022,6 +1092,26 @@ def _csrf_check():
             return jsonify({"ok": False,
                             "error": "Session expired. Reload the page and try again."}), 403
         abort(403)
+
+
+@app.before_request
+def _first_run_setup_guard():
+    """First run: while no admin account exists, every page goes to
+    the setup page first, so the owner creates the admin login
+    before anything else. Static files, the health check, robots
+    and the sitemap stay reachable, and the setup page itself is
+    always reachable, so leaving setup half done never locks the
+    site. The moment an admin exists this guard does nothing and
+    the setup page is closed for good."""
+    if request.endpoint in ("setup", "static", "health", "robots_txt",
+                            "sitemap_xml"):
+        return None
+    if _admin_exists():
+        return None
+    if request.path.startswith("/api/"):
+        return jsonify({"ok": False,
+                        "error": "Finish the admin setup first."}), 503
+    return redirect(url_for("setup"))
 
 
 @app.before_request
@@ -1312,6 +1402,20 @@ def _seed_admin():
 
 
 _seed_admin()
+
+
+def _admin_exists():
+    """True when the database already has an admin account. Checked
+    on every page request until setup is done, so the setup page
+    closes the moment the first admin exists, whether it came from
+    the setup page or from the ROAD_ADMIN_EMAIL env seed."""
+    conn = store.connect()
+    try:
+        return conn.execute(
+            "SELECT id FROM users WHERE is_admin=1 LIMIT 1").fetchone() \
+            is not None
+    finally:
+        conn.close()
 
 
 def _bump_session_version(user_id):
@@ -3018,6 +3122,86 @@ def index():
     return redirect(url_for("login"))
 
 
+@app.route("/setup", methods=["GET", "POST"])
+def setup():
+    """Create the first admin account. Only reachable while no
+    admin exists. The guard above sends every first visit here,
+    and this route checks again inside the write transaction, so
+    two setup submits at the same moment still create only one
+    admin. Once an admin exists, this page only redirects away."""
+    if _admin_exists():
+        if current_user():
+            return redirect(url_for("dashboard"))
+        return redirect(url_for("login"))
+    error = ""
+    email = ""
+    if request.method == "POST":
+        # Same attempt budget as login, so the setup form cannot be
+        # hammered while it is open.
+        if _rate_limited(("setup", request.remote_addr), 5, 60) or \
+                _rate_limited(("setup-h", request.remote_addr), 20, 3600):
+            error = "Too many attempts from this address. Try again later."
+            return render_template("setup.html", error=error,
+                                   email=email), 429
+        email = (request.form.get("email") or "").strip().lower()[:254]
+        password = request.form.get("password") or ""
+        confirm = request.form.get("confirm_password") or ""
+        if not email or not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$",
+                                     email):
+            error = "Enter a valid email address."
+        elif len(password) < MIN_PASSWORD_LEN or len(password) > 128:
+            error = ("Password must be %d to 128 characters."
+                     % MIN_PASSWORD_LEN)
+        elif password != confirm:
+            error = "The two passwords do not match. Type them again."
+        else:
+            conn = store.connect()
+            try:
+                # BEGIN IMMEDIATE takes the write lock before the
+                # admin check, so a second setup submit waits here
+                # and then sees the admin the first one created.
+                conn.execute("BEGIN IMMEDIATE")
+                if conn.execute(
+                        "SELECT id FROM users WHERE is_admin=1 LIMIT 1"
+                ).fetchone():
+                    conn.rollback()
+                    return redirect(url_for("login"))
+                if conn.execute("SELECT id FROM users WHERE email=?",
+                                (email,)).fetchone():
+                    conn.rollback()
+                    error = ("An account with this email already exists. "
+                             "Use a different email for the admin.")
+                    return render_template("setup.html", error=error,
+                                           email=email)
+                username = (email.split("@")[0] or "admin")[:50]
+                base, n = username, 1
+                while conn.execute(
+                        "SELECT id FROM users WHERE username=?",
+                        (username,)).fetchone():
+                    n += 1
+                    username = "%s%d" % (base, n)
+                conn.execute(
+                    "INSERT INTO users (email, username, password_hash,"
+                    " is_admin, created_at) VALUES (?,?,?,?,?)",
+                    (email, username, generate_password_hash(password), 1,
+                     now_str()))
+                user = conn.execute(
+                    "SELECT * FROM users WHERE email=?",
+                    (email,)).fetchone()
+                conn.execute(
+                    "INSERT INTO login_events (user_id, identifier,"
+                    " success, ip, created_at) VALUES (?,?,?,?,?)",
+                    (user["id"], email, 1, request.remote_addr, now_str()))
+                conn.commit()
+            finally:
+                conn.close()
+            _log_admin_action(None, user["id"], "setup_admin_created")
+            _login_user(user, True)
+            flash("Your admin account is ready. Welcome to RoadxSolutions.")
+            return redirect(url_for("dashboard"))
+    return render_template("setup.html", error=error, email=email)
+
+
 # ---------------------------------------------------------------- public search
 
 def _digits(s):
@@ -3551,6 +3735,7 @@ def robots_txt():
         "Disallow: /history",
         "Disallow: /errors",
         "Disallow: /reports",
+        "Disallow: /setup",
         "Disallow: /forgot",
         "Disallow: /reset",
         "Sitemap: %s" % url_for("sitemap_xml", _external=True),
@@ -4358,12 +4543,24 @@ def forgot():
                     (user["id"], generate_password_hash(code), now_str(),
                      expires))
                 conn.commit()
+                if _code_email_configured():
+                    # Brevo, Resend or SMTP is set up, so the code
+                    # goes straight to the user by email. The admin
+                    # relay on the Admin page still works as a
+                    # fallback. The result is not shown either way,
+                    # so nothing reveals whether the account exists.
+                    _send_reset_code_email(email, code)
             # L2: the same message either way. Never reveal whether the
             # email has an account.
-            message = ("If an account exists for that email, a reset was requested. "
-                       "Ask the site admin to generate your one-time code, "
-                       "then use it on the Reset Password page. "
-                       "The code expires in 15 minutes.")
+            if _code_email_configured():
+                message = ("If an account exists for that email, a reset code "
+                           "was emailed to it. Enter the code on the Reset "
+                           "Password page. The code expires in 15 minutes.")
+            else:
+                message = ("If an account exists for that email, a reset was requested. "
+                           "Ask the site admin to generate your one-time code, "
+                           "then use it on the Reset Password page. "
+                           "The code expires in 15 minutes.")
         finally:
             conn.close()
     return render_template("forgot.html", message=message, error=error)
