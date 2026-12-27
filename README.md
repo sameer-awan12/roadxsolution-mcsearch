@@ -83,7 +83,14 @@ value in production. If unset, a random key is generated for that process
 only and sessions will not survive a restart), `ROAD_DB_PATH` (SQLite file
 location), `ROAD_ADMIN_EMAIL` / `ROAD_ADMIN_PASSWORD` (seed the admin
 account), `SESSION_COOKIE_SECURE` (`1` by default; set to `0` only for
-plain-HTTP local testing), `ROAD_SOCRATA_APP_TOKEN` (free Socrata token. Raises the owner-name lookup limit).
+plain-HTTP local testing), `ROAD_SOCRATA_APP_TOKEN` (free Socrata token. Raises the census and
+owner-name lookup limit), `RESEND_API_KEY` + `RESEND_FROM` (send login
+and signup codes through the Resend HTTPS API. Render free blocks
+outbound SMTP, so this is the working email path there. RESEND_FROM
+must be on a domain verified in Resend), `SENTRY_DSN` (report
+unexpected errors to Sentry. Unset means nothing is sent),
+`ROAD_SAFER_MAX_CONCURRENT` (global cap on scan, bulk and recheck
+SAFER checks running at once, default 20).
 
 Scan speed: a Census pre-filter runs first, pipelined in parallel
 batches ahead of the SAFER workers (`ROAD_CENSUS_PARALLEL`, default

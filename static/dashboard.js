@@ -42,7 +42,8 @@ async function poll() {
       if (d.retrying) detail.push(d.retrying + ' waiting to retry' + (d.next_retry_in ? ', next try in ' + d.next_retry_in + ' sec' : ''));
       document.getElementById('scan-detail').textContent = detail.join('. ') + (detail.length ? '.' : '');
       var summaryEl = document.getElementById('scan-summary');
-      if (d.summary) { summaryEl.textContent = d.summary; summaryEl.classList.remove('hidden'); }
+      var notice = d.waiting_message || d.summary;
+      if (notice) { summaryEl.textContent = notice; summaryEl.classList.remove('hidden'); }
       else summaryEl.classList.add('hidden');
       var pct = d.total ? Math.round(d.current / d.total * 100) : 0;
       document.getElementById('bar').style.width = pct + '%';
@@ -54,7 +55,9 @@ async function poll() {
           : (d.total ? 'Last scan: ' + d.status + '. ' + d.current + ' checked, ' + d.results_count + ' qualified.' : 'Idle. No scan running.');
       }
       document.getElementById('btn-start').disabled = d.running;
-      document.getElementById('btn-stop').disabled = !d.running;
+      var stopBtn = document.getElementById('btn-stop');
+      stopBtn.disabled = !d.running;
+      stopBtn.textContent = d.waiting_message ? 'Stop and resume later' : 'Stop';
       document.getElementById('btn-resume').classList.toggle('hidden', !d.can_resume);
       var body = document.getElementById('log-body');
       body.innerHTML = d.recent_log.map(function (x) {

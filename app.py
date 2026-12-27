@@ -19,8 +19,14 @@ import secrets
 import smtplib
 import sqlite3
 import string
+import sys
 import threading
 import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 
@@ -54,7 +60,8 @@ from safer import (check_mc, check_usdot, search_by_name,
                    cooldown_remaining, census_prefilter_enabled,
                    census_batch_size, fetch_census_batch,
                    census_skip_record, census_provisional_record,
-                   census_parallel_batches)
+                   census_parallel_batches, fetch_census_by_dot,
+                   census_row_mc_numbers)
 from commodity import (COMMODITIES, EQUIPMENT_COMMODITIES, commodity_names,
                         equipment_label, expected_trucks,
                         carrier_matches_commodity,
@@ -778,69 +785,91 @@ def _smtp_config():
             "password": password, "from": sender}
 
 
-def _send_login_otp_email(to_email, code):
-    """Send the 6-digit login code. Returns (True, None) on success,
-    (False, message) when email is not configured or sending fails.
-    The code is never logged."""
+def _send_code_email(to_email, subject, body, not_configured,
+                     fail_message):
+    """Send one code email. Returns (True, None) or (False, message).
+
+    Render free blocks outbound SMTP ports, so Gmail SMTP cannot
+    send from Render even with the right password. When
+    RESEND_API_KEY and RESEND_FROM are set, the code goes through
+    the Resend HTTPS API instead. RESEND_FROM must be an address on
+    a domain verified in Resend. Without those two values the old
+    SMTP path is used exactly as before. The code is never logged.
+    """
+    api_key = (os.environ.get("RESEND_API_KEY") or "").strip()
+    resend_from = (os.environ.get("RESEND_FROM") or "").strip()
+    if api_key and resend_from:
+        payload = json.dumps({
+            "from": resend_from, "to": [to_email],
+            "subject": subject, "text": body}).encode()
+        req = urllib.request.Request(
+            "https://api.resend.com/emails", data=payload,
+            method="POST",
+            headers={"Authorization": "Bearer %s" % api_key,
+                     "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                if 200 <= resp.status < 300:
+                    return (True, None)
+        except Exception:
+            pass
+        return (False, fail_message)
     cfg = _smtp_config()
     if cfg is None:
-        return (False, OTP_NOT_CONFIGURED_MESSAGE)
+        return (False, not_configured)
     msg = EmailMessage()
-    msg["Subject"] = "Your RoadxSolutions login code"
+    msg["Subject"] = subject
     msg["From"] = cfg["from"]
     msg["To"] = to_email
-    msg.set_content(
-        "Your RoadxSolutions login code is: %s\n\n"
-        "It expires in %d minutes and can be used once. "
-        "If you did not request this code, ignore this email.\n"
-        % (code, OTP_EXPIRY_MINUTES))
+    msg.set_content(body)
     try:
         with smtplib.SMTP(cfg["host"], cfg["port"], timeout=15) as smtp:
             smtp.ehlo()
-            # M3 (2026-12-10): a STARTTLS failure is fatal. Never
-            # send a login/signup code in plaintext. A failure raises
-            # into the outer except, which returns "Could not send..".
-            smtp.starttls()
-            smtp.ehlo()
+            # A STARTTLS failure is fatal. Never send a login or
+            # signup code in plaintext. The one exception is a
+            # local test server: SMTP_STARTTLS=0 is honoured only
+            # for a localhost host with ALLOW_INSECURE_DEV=1, which
+            # production never sets.
+            _local_test = (
+                os.environ.get("SMTP_STARTTLS", "1").strip() == "0"
+                and cfg["host"] in ("127.0.0.1", "localhost", "::1")
+                and os.environ.get("ALLOW_INSECURE_DEV") == "1"
+                and not os.environ.get("RENDER"))
+            if not _local_test:
+                smtp.starttls()
+                smtp.ehlo()
             smtp.login(cfg["user"], cfg["password"])
             smtp.send_message(msg)
     except Exception:
-        return (False, "Could not send the login code right now. Try again "
-                       "later, or sign in with your password.")
+        return (False, fail_message)
     return (True, None)
 
 
+def _send_login_otp_email(to_email, code):
+    """Send the 6-digit login code."""
+    return _send_code_email(
+        to_email, "Your RoadxSolutions login code",
+        "Your RoadxSolutions login code is: %s\n\n"
+        "It expires in %d minutes and can be used once. "
+        "If you did not request this code, ignore this email.\n"
+        % (code, OTP_EXPIRY_MINUTES),
+        OTP_NOT_CONFIGURED_MESSAGE,
+        "Could not send the login code right now. Try again "
+        "later, or sign in with your password.")
+
+
 def _send_signup_verify_email(to_email, code):
-    """Send the 6-digit signup verification code. Returns (True, None)
-    on success, (False, message) when email is not configured or
-    sending fails. The code is never logged."""
-    cfg = _smtp_config()
-    if cfg is None:
-        return (False, SIGNUP_VERIFY_NOT_CONFIGURED_MESSAGE)
-    msg = EmailMessage()
-    msg["Subject"] = "Your RoadxSolutions signup code"
-    msg["From"] = cfg["from"]
-    msg["To"] = to_email
-    msg.set_content(
+    """Send the 6-digit signup verification code."""
+    return _send_code_email(
+        to_email, "Your RoadxSolutions signup code",
         "Your RoadxSolutions signup verification code is: %s\n\n"
         "Enter it to finish creating your account. It expires in %d "
         "minutes and can be used once. If you did not request this "
         "code, ignore this email.\n"
-        % (code, OTP_EXPIRY_MINUTES))
-    try:
-        with smtplib.SMTP(cfg["host"], cfg["port"], timeout=15) as smtp:
-            smtp.ehlo()
-            # M3 (2026-12-10): a STARTTLS failure is fatal. Never
-            # send a login/signup code in plaintext. A failure raises
-            # into the outer except, which returns "Could not send..".
-            smtp.starttls()
-            smtp.ehlo()
-            smtp.login(cfg["user"], cfg["password"])
-            smtp.send_message(msg)
-    except Exception:
-        return (False, "Could not send the verification code right now. "
-                       "Try again later.")
-    return (True, None)
+        % (code, OTP_EXPIRY_MINUTES),
+        SIGNUP_VERIFY_NOT_CONFIGURED_MESSAGE,
+        "Could not send the verification code right now. "
+        "Try again later.")
 
 
 def _otp_fails_inc(email):
@@ -1150,6 +1179,7 @@ def _handle_404(err):
 @app.errorhandler(500)
 def _handle_500(err):
     app.logger.exception("Unhandled error on %s", request.path)
+    _sentry_capture(err, context="http 500 %s" % request.path)
     if request.path.startswith("/api/"):
         return jsonify({"ok": False,
                         "error": "Something went wrong. Please try again."}), 500
@@ -1163,6 +1193,68 @@ def _handle_500(err):
 
 # --- admin seeding (C1): the admin comes from env vars, NEVER from
 # "first signup wins" -----------------------------------------------------
+
+# --- Sentry error tracking, env gated --------------------------------------
+# Set SENTRY_DSN on Render and unexpected errors are reported to
+# Sentry. With no DSN nothing is sent and nothing changes. This is
+# a tiny reporter built on the standard library, so no new
+# dependency is needed. It only sends the error type, message and
+# traceback. It never sends form data, codes or passwords.
+def _sentry_capture(exc, context=""):
+    dsn = (os.environ.get("SENTRY_DSN") or "").strip()
+    if not dsn:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(dsn)
+        project = parsed.path.strip("/").split("/")[0]
+        if not parsed.username or not parsed.hostname or not project:
+            return False
+        event_id = uuid.uuid4().hex
+        event = {
+            "event_id": event_id,
+            "timestamp": time.time(),
+            "platform": "python",
+            "level": "error",
+            "logger": "roadxsolutions",
+            "message": {"formatted": "%s: %s" % (type(exc).__name__, exc)},
+            "tags": {"context": context or "app"},
+            "exception": {"values": [{
+                "type": type(exc).__name__,
+                "value": str(exc),
+                "stacktrace": {"frames": [
+                    {"filename": frame.filename,
+                     "function": frame.name,
+                     "lineno": frame.lineno}
+                    for frame in traceback.extract_tb(
+                        exc.__traceback__)][-20:]},
+            }]},
+        }
+        envelope = "\n".join([
+            json.dumps({"event_id": event_id,
+                        "dsn": dsn}),
+            json.dumps({"type": "event"}),
+            json.dumps(event),
+        ]).encode()
+        url = "%s://%s/api/%s/envelope/" % (
+            parsed.scheme or "https", parsed.hostname, project)
+        req = urllib.request.Request(
+            url, data=envelope, method="POST",
+            headers={"Content-Type": "application/x-sentry-envelope",
+                     "X-Sentry-Auth": (
+                         "Sentry sentry_version=7, "
+                         "sentry_client=roadx/1.0, "
+                         "sentry_key=%s" % parsed.username)})
+        def _send():
+            try:
+                urllib.request.urlopen(req, timeout=5).read()
+            except Exception:
+                pass
+        threading.Thread(target=_send, daemon=True).start()
+        return True
+    except Exception:
+        return False
+
+
 def _seed_admin():
     """Create (or promote) the admin account from ROAD_ADMIN_EMAIL /
     ROAD_ADMIN_PASSWORD when the database has no admin yet. Never
@@ -1768,6 +1860,9 @@ def _human_error_reason(rec):
         return "SAFER took too long to answer. We will try again."
     if "http 5" in text:
         return "SAFER had a server problem. We will try again."
+    if "not a carrier snapshot" in text:
+        return ("SAFER sent a block or maintenance page instead of "
+                "the carrier record. We will try again.")
     if "could not save" in text:
         return "We could not save this check. We will try again."
     return "The check could not finish. We will try again."
@@ -1952,6 +2047,47 @@ def _persist_scan_stats(scan_db_id, stats, conn=None):
 
 
 
+def _recompute_scan_counters(conn, scan):
+    """Set a scan counters from its saved final results.
+
+    Resume starts again from the watermark, so MCs past the
+    watermark that already finished get checked again. Without
+    this, checked and qualified counted those MCs twice and could
+    pass the scan total. Counting distinct MCs with a final result
+    in scan_log first keeps the counters honest. Provisional and
+    waiting rows are not final and do not count."""
+    rows = conn.execute(
+        "SELECT mc_number, status, note FROM scan_log"
+        " WHERE user_id=? AND scan_id=?",
+        (scan["user_id"], scan["scan_id"])).fetchall()
+    final = {}
+    census_skipped = 0
+    for row in rows:
+        status = row["status"] or ""
+        if status in ("Waiting for SAFER", "Retrying"):
+            continue
+        try:
+            mc = int(row["mc_number"])
+        except (TypeError, ValueError):
+            continue
+        if not (scan["start_mc"] <= mc <= scan["end_mc"]):
+            continue
+        if mc not in final:
+            final[mc] = status
+            if (row["note"] or "").startswith("Census pre-filter"):
+                census_skipped += 1
+        elif status == "Qualified":
+            final[mc] = status
+    checked = len(final)
+    qualified = sum(1 for v in final.values() if v == "Qualified")
+    not_found = sum(1 for v in final.values() if v == "Not Found")
+    conn.execute(
+        "UPDATE scans SET checked=?, qualified=?, not_found=?,"
+        " census_skipped=? WHERE id=?",
+        (checked, qualified, not_found, census_skipped, scan["id"]))
+    return checked, qualified, not_found
+
+
 def run_scan(user_id, scan_db_id, scan_id, start_mc, end_mc, cargo_types,
              fleet=(None, None), commodity=None):
     """Background thread: walk an MC range, checking each against SAFER.
@@ -1979,11 +2115,12 @@ def run_scan(user_id, scan_db_id, scan_id, start_mc, end_mc, cargo_types,
     started = time.time()
     stats = {"census_skipped": 0, "safer_calls": 0, "provisional": 0,
              "retrying": 0, "next_retry_at": 0.0,
-             "started_at": started}
+             "waiting_message": "", "started_at": started}
+    scan_error = ""
     entry["stats"] = stats
     commodity_keywords = None
     if commodity:
-        commodity_keywords = (COMMODENCIES.get(commodity) or {}).get(
+        commodity_keywords = (COMMODITIES.get(commodity) or {}).get(
             "keywords")
     write_conn = store.connect()
     census_pool = concurrent.futures.ThreadPoolExecutor(
@@ -2093,6 +2230,11 @@ def run_scan(user_id, scan_db_id, scan_id, start_mc, end_mc, cargo_types,
             stats["retrying"] = len(retry_heap)
             stats["next_retry_at"] = time.time() + max(
                 0.0, retry_heap[0][0] - time.monotonic())
+            stats["waiting_message"] = (
+                "SAFER is not answering right now, so this scan is "
+                "waiting and trying again on its own. Nothing is "
+                "lost. You can leave it running, or press Stop and "
+                "resume later.")
 
         def finalize_batch(pairs):
             """Persist final results. Census skips arrive in batches
@@ -2331,6 +2473,8 @@ def run_scan(user_id, scan_db_id, scan_id, start_mc, end_mc, cargo_types,
                 if now - last_stats_persist >= 5.0:
                     last_stats_persist = now
                     stats["retrying"] = len(retry_heap)
+                    if not retry_heap:
+                        stats["waiting_message"] = ""
                     if retry_heap:
                         stats["next_retry_at"] = time.time() + max(
                             0.0, retry_heap[0][0] - now)
@@ -2391,10 +2535,26 @@ def run_scan(user_id, scan_db_id, scan_id, start_mc, end_mc, cargo_types,
                     finalize_batch([(mc, rec)])
             for fut in in_flight:
                 fut.cancel()
+    except Exception:
+        # An unexpected problem must never mark the scan Completed
+        # while MCs are still unchecked. The scan pauses instead,
+        # the reason is saved in plain words, and Resume picks the
+        # rest up from the watermark. Waiting MCs stay in the
+        # pending queue.
+        app.logger.exception("Scan %s stopped on an unexpected "
+                             "problem", scan_id)
+        _sentry_capture(sys.exc_info()[1], context="scan")
+        scan_error = ("The scan hit an unexpected problem and "
+                      "paused. No MCs were lost. Press Resume Scan "
+                      "to carry on from where it stopped.")
+        stop.set()
     finally:
         census_pool.shutdown(wait=False, cancel_futures=True)
         duration = int(time.time() - started)
-        status = "Stopped" if stop.is_set() else "Completed"
+        if scan_error:
+            status = "Paused"
+        else:
+            status = "Stopped" if stop.is_set() else "Completed"
         if status == "Completed":
             stats["retrying"] = 0
             stats["provisional"] = 0
@@ -2411,8 +2571,9 @@ def run_scan(user_id, scan_db_id, scan_id, start_mc, end_mc, cargo_types,
             with _DB_WRITE_LOCK:
                 write_conn.execute(
                     "UPDATE scans SET status=?, finished_at=?,"
-                    " duration_seconds=? WHERE id=?",
-                    (status, now_str(), duration, scan_db_id))
+                    " duration_seconds=?, error_message=? WHERE id=?",
+                    (status, now_str(), duration,
+                     scan_error or None, scan_db_id))
                 write_conn.commit()
         finally:
             write_conn.close()
@@ -2502,6 +2663,7 @@ def run_motus(user_id, run_db_id, kind, usdots, cargo_types):
     stats = {"safer_calls": 0, "retrying": 0, "next_retry_at": 0.0,
              "started_at": time.time()}
     entry["stats"] = stats
+    run_error = ""
     write_conn = store.connect()
     try:
         pending = deque(enumerate(usdots))
@@ -2605,8 +2767,17 @@ def run_motus(user_id, run_db_id, kind, usdots, cargo_types):
                             _retry_backoff_seconds(attempts.get(idx, 1)))
             for fut in in_flight:
                 fut.cancel()
+    except Exception:
+        app.logger.exception("Motus run %s stopped on an unexpected "
+                             "problem", run_db_id)
+        _sentry_capture(sys.exc_info()[1], context="motus")
+        run_error = ("This run hit an unexpected problem and "
+                     "paused. No checks were lost. The waiting "
+                     "checks will be tried again on their own.")
+        stop.set()
     finally:
-        status = "Stopped" if stop.is_set() else "Completed"
+        status = "Paused" if run_error else (
+            "Stopped" if stop.is_set() else "Completed")
         if status == "Completed":
             stats["retrying"] = 0
             stats["next_retry_at"] = 0.0
@@ -2614,9 +2785,10 @@ def run_motus(user_id, run_db_id, kind, usdots, cargo_types):
             with _DB_WRITE_LOCK:
                 write_conn.execute(
                     "UPDATE motus_runs SET status=?, finished_at=?,"
-                    " safer_calls=?, retrying=? WHERE id=?",
+                    " safer_calls=?, retrying=?, error_message=?"
+                    " WHERE id=?",
                     (status, now_str(), stats["safer_calls"],
-                     stats["retrying"], run_db_id))
+                     stats["retrying"], run_error or None, run_db_id))
                 write_conn.commit()
         finally:
             write_conn.close()
@@ -3056,12 +3228,12 @@ def _run_carrier_search(q, stype, user_id=None):
             return {"kind": "message",
                     "text": "Phone search looks through saved carriers. Sign in to search yours, or search by MC or USDOT for a live SAFER check."}
         return {"kind": "message",
-                "text": "No carrier with this phone number in our checked carriers yet \u2014 search by MC or USDOT for a live SAFER check."}
+                "text": "No carrier with this phone number in our checked carriers yet. Search by MC or USDOT for a live SAFER check."}
     if stype == "email":
         # The app stores no carrier email addresses, so there is nothing
         # to match an email against.
         return {"kind": "message",
-                "text": "We don't store carrier email addresses, so there's nothing to match an email against \u2014 search by MC, USDOT or company name instead."}
+                "text": "We don't store carrier email addresses, so there's nothing to match an email against. Search by MC, USDOT or company name instead."}
     if stype == "name":
         return _name_search(q, user_id)
     # auto-detect
@@ -3122,40 +3294,141 @@ BULK_DEADLINE_SECONDS = min(max(BULK_DEADLINE_SECONDS, 5.0), 110.0)
 
 
 def _bulk_row(input_text, kind, rec):
+    status = rec.get("status") or ""
+    note = rec.get("note") or ""
+    if status == "Error":
+        # Bulk lines never end as a final Error. SAFER could not
+        # answer this time, so the line waits and the user is told
+        # plainly to try it again in a bit.
+        status = "Waiting for SAFER"
+        note = _human_error_reason(rec)
     return {"input": input_text, "kind": kind,
             "mc_number": rec.get("mc_number") or "",
             "usdot_number": rec.get("usdot_number") or "",
             "legal_name": rec.get("legal_name") or "",
             "city": rec.get("city") or "", "state": rec.get("state") or "",
             "phone": rec.get("phone") or "",
-            "status": rec.get("status") or "",
+            "status": status,
             "authority_status": rec.get("authority_status") or "",
             "cargo": ", ".join(rec.get("cargo_carried") or []),
             "qualified": bool(rec.get("qualified")),
-            "note": rec.get("note") or ""}
+            "note": note}
 
 
-def _bulk_line_check(line):
+def _bulk_census_maps(lines):
+    """Census identity maps for a bulk list, fetched in two queries.
+
+    Returns (mc_rows, dot_rows). Either map is None when census is
+    off or failed, and bulk then checks the old way. With the maps,
+    a bare number needs only the SAFER calls census proves exist:
+    one call when the MC and USDOT are the same carrier, and no
+    call at all for an identity census proves is inactive."""
+    mc_numbers, dot_numbers = [], []
+    for line in lines:
+        s = line.strip()
+        m = re.match(r"^(mc|dot|usdot)[\s\-#]*(\d+)\s*$", s, re.I)
+        if m:
+            if m.group(1).lower() == "mc":
+                mc_numbers.append(m.group(2))
+            else:
+                dot_numbers.append(m.group(2))
+        elif s.isdigit() and len(s) <= 8:
+            mc_numbers.append(s)
+            dot_numbers.append(s)
+    mc_rows = dot_rows = None
+    try:
+        if mc_numbers:
+            mc_rows = _fetch_census_batch_cached(
+                [int(n) for n in mc_numbers])
+    except Exception:
+        mc_rows = None
+    try:
+        if dot_numbers:
+            dot_rows = fetch_census_by_dot(dot_numbers)
+    except Exception:
+        dot_rows = None
+    return mc_rows, dot_rows
+
+
+def _bulk_line_check(line, mc_rows=None, dot_rows=None):
     """Check one bulk line. Returns row dicts (usually one; two when the
-    number is both a live USDOT and a live MC)."""
+    number is both a live USDOT and a live MC for different carriers)."""
+    cargo = ("general", "fresh", "reefer")
     s = line.strip()
     m = re.match(r"^(mc|dot|usdot)[\s\-#]*(\d+)\s*$", s, re.I)
     if m:
         kind, num = m.group(1).lower(), m.group(2)
         if kind == "mc":
-            return [_bulk_row(s, "MC",
-                              check_mc(num, ("general", "fresh", "reefer")))]
-        return [_bulk_row(s, "USDOT",
-                          check_usdot(num, ("general", "fresh", "reefer")))]
+            row = (mc_rows or {}).get(str(int(num)))
+            if row:
+                skip = census_skip_record(num, row, cargo)
+                if skip is not None:
+                    return [_bulk_row(s, "MC", skip)]
+            return [_bulk_row(s, "MC", check_mc(num, cargo))]
+        row = (dot_rows or {}).get(str(int(num)))
+        if row:
+            mcs = census_row_mc_numbers(row)
+            skip = census_skip_record(mcs[0] if mcs else num, row, cargo)
+            if skip is not None:
+                skip["usdot_number"] = str(int(num))
+                if not mcs:
+                    skip["mc_number"] = ""
+                return [_bulk_row(s, "USDOT", skip)]
+        return [_bulk_row(s, "USDOT", check_usdot(num, cargo))]
     digits = _digits(s)
     if not digits or not digits.isdigit() or len(digits) > 8:
         return [{"input": s, "kind": "Unknown", "mc_number": "",
                  "usdot_number": "", "legal_name": "", "city": "",
-                 "state": "", "phone": "", "status": "Error",
+                 "state": "", "phone": "", "status": "Invalid number",
                  "authority_status": "", "cargo": "", "qualified": False,
                  "note": "Not a valid MC or DOT number. One number per line."}]
-    dot = check_usdot(digits, ("general", "fresh", "reefer"))
-    mc = check_mc(digits, ("general", "fresh", "reefer"))
+    num = str(int(digits))
+    mc_row = (mc_rows or {}).get(num)
+    dot_row = (dot_rows or {}).get(num)
+    if mc_rows is not None or dot_rows is not None:
+        # Census answered. Trust its identity map: only check the
+        # identities it proves exist. When both are the same
+        # carrier, one SAFER call answers both.
+        if mc_row and dot_row:
+            same = str(mc_row.get("dot_number") or "").lstrip("0") == num \
+                or num in census_row_mc_numbers(dot_row)
+            if same:
+                skip = census_skip_record(num, mc_row, cargo)
+                if skip is not None:
+                    return [_bulk_row(s, "MC", skip)]
+                return [_bulk_row(s, "MC", check_mc(num, cargo))]
+            rows = []
+            skip = census_skip_record(num, mc_row, cargo)
+            rows.append(_bulk_row(s, "MC", skip or check_mc(num, cargo)))
+            mcs = census_row_mc_numbers(dot_row)
+            skip = census_skip_record(mcs[0] if mcs else num,
+                                      dot_row, cargo)
+            if skip is not None:
+                skip["usdot_number"] = num
+                rows.append(_bulk_row(s, "USDOT", skip))
+            else:
+                rows.append(_bulk_row(s, "USDOT",
+                                      check_usdot(num, cargo)))
+            return rows
+        if mc_row:
+            skip = census_skip_record(num, mc_row, cargo)
+            if skip is not None:
+                return [_bulk_row(s, "MC", skip)]
+            return [_bulk_row(s, "MC", check_mc(num, cargo))]
+        if dot_row:
+            mcs = census_row_mc_numbers(dot_row)
+            skip = census_skip_record(mcs[0] if mcs else num,
+                                      dot_row, cargo)
+            if skip is not None:
+                skip["usdot_number"] = num
+                if not mcs:
+                    skip["mc_number"] = ""
+                return [_bulk_row(s, "USDOT", skip)]
+            return [_bulk_row(s, "USDOT", check_usdot(num, cargo))]
+        # Census knows neither identity. It can lag a brand new
+        # carrier, so fall through and ask SAFER both ways.
+    dot = check_usdot(digits, cargo)
+    mc = check_mc(digits, cargo)
 
     def _usable(rec):
         return bool(rec.get("found")) and not rec.get("fetch_error") \
@@ -3175,11 +3448,11 @@ def _bulk_line_check(line):
 
 def _run_bulk_search(raw):
     """Bulk search: one MC/DOT per line, up to BULK_MAX_LINES, checked
-    in parallel. Returns the bulk result dict. The run is deadline-
-    bounded (BULK_DEADLINE_SECONDS): lines still running when the
-    deadline hits are returned as "Not checked" rows and the result
-    is flagged partial. The user gets what finished instead of a
-    worker timeout with nothing."""
+    in parallel. Census identity maps are fetched first in two
+    queries, so most lines cost one SAFER call or none. The run is
+    deadline bounded (BULK_DEADLINE_SECONDS): lines still running
+    when the deadline hits are returned as "Not checked" rows and
+    the result is flagged partial. No line ends as a final Error."""
     lines = [ln.strip() for ln in (raw or "").splitlines() if ln.strip()]
     seen, uniq = set(), []
     for ln in lines:
@@ -3189,45 +3462,50 @@ def _run_bulk_search(raw):
             uniq.append(ln)
     capped = len(uniq) > BULK_MAX_LINES
     uniq = uniq[:BULK_MAX_LINES]
+    mc_rows, dot_rows = _bulk_census_maps(uniq)
     rows = []
     unchecked = 0
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=SCAN_WORKERS)
     try:
-        futs = [ex.submit(_bulk_line_check, ln) for ln in uniq]
+        futs = [ex.submit(_bulk_line_check, ln, mc_rows, dot_rows)
+                for ln in uniq]
         done, _not_done = concurrent.futures.wait(
             futs, timeout=BULK_DEADLINE_SECONDS)
         for fut, ln in zip(futs, uniq):
             if fut in done:
                 try:
                     rows.extend(fut.result())
-                except Exception as exc:
-                    rows.append({"input": ln, "kind": "Unknown", "mc_number": "",
-                                 "usdot_number": "", "legal_name": "",
-                                 "city": "", "state": "", "phone": "",
-                                 "status": "Error", "authority_status": "",
-                                 "cargo": "", "qualified": False,
-                                 "note": "Check failed: %s" % exc})
+                except Exception:
+                    app.logger.exception("Bulk line check failed")
+                    rows.append({"input": ln, "kind": "Unknown",
+                                 "mc_number": "", "usdot_number": "",
+                                 "legal_name": "", "city": "",
+                                 "state": "", "phone": "",
+                                 "status": "Waiting for SAFER",
+                                 "authority_status": "", "cargo": "",
+                                 "qualified": False,
+                                 "note": "The check could not finish. "
+                                         "Try this number again in a bit."})
             else:
-                # Past the deadline: report the line as not checked
-                # rather than dropping it silently.
                 unchecked += 1
                 rows.append({"input": ln, "kind": "Unknown", "mc_number": "",
                              "usdot_number": "", "legal_name": "",
                              "city": "", "state": "", "phone": "",
-                             "status": "Not checked", "authority_status": "",
-                             "cargo": "", "qualified": False,
+                             "status": "Not checked",
+                             "authority_status": "", "cargo": "",
+                             "qualified": False,
                              "note": "Not checked. The bulk search ran out"
                                      " of time. Try this number on its own."})
     finally:
-        # Do NOT wait for stragglers: a hung SAFER fetch would hold
-        # this request past the gunicorn timeout. Running checks finish
-        # in the background; queued ones are cancelled.
         ex.shutdown(wait=False, cancel_futures=True)
     return {"kind": "bulk", "rows": rows, "total": len(uniq),
             "checked": len(uniq) - unchecked,
             "qualified": sum(1 for r in rows if r["qualified"]),
             "not_found": sum(1 for r in rows if r["status"] == "Not Found"),
-            "errors": sum(1 for r in rows if r["status"] == "Error"),
+            "errors": sum(1 for r in rows
+                          if r["status"] == "Waiting for SAFER"),
+            "waiting": sum(1 for r in rows
+                           if r["status"] == "Waiting for SAFER"),
             "capped": capped, "cap": BULK_MAX_LINES,
             "partial": unchecked > 0, "unchecked": unchecked}
 
@@ -3290,6 +3568,49 @@ def carrier_search():
                       "text": "Search failed. Please try again."}
     return render_template("search.html", user=user, q=q, stype=stype,
                            result=result, mode=mode, bulk=bulk)
+
+
+@app.route("/robots.txt")
+def robots_txt():
+    """Search engines may index the public carrier search. Login,
+    dashboard and every account page stay out of the index. URLs
+    come from the request, so a future custom domain works with no
+    code change."""
+    lines = [
+        "User-agent: *",
+        "Allow: /search",
+        "Disallow: /login",
+        "Disallow: /dashboard",
+        "Disallow: /api/",
+        "Disallow: /admin",
+        "Disallow: /settings",
+        "Disallow: /qualified",
+        "Disallow: /motus",
+        "Disallow: /register",
+        "Disallow: /restarted",
+        "Disallow: /saved",
+        "Disallow: /notes",
+        "Disallow: /history",
+        "Disallow: /errors",
+        "Disallow: /reports",
+        "Disallow: /forgot",
+        "Disallow: /reset",
+        "Sitemap: %s" % url_for("sitemap_xml", _external=True),
+        "",
+    ]
+    return Response("\n".join(lines), mimetype="text/plain")
+
+
+@app.route("/sitemap.xml")
+def sitemap_xml():
+    """Only the public pages belong in the sitemap."""
+    urls = [url_for("carrier_search", _external=True)]
+    items = "".join(
+        "<url><loc>%s</loc></url>" % html.escape(u) for u in urls)
+    body = ('<?xml version="1.0" encoding="UTF-8"?>'
+            '<urlset xmlns="http://www.sitemaps.org/schemas/'
+            'sitemap/0.9">%s</urlset>' % items)
+    return Response(body, mimetype="application/xml")
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -4290,6 +4611,14 @@ def api_status():
                 0, int(live["next_retry_at"] - time.time()))
         skipped = max(0, scan["checked"] - scan["qualified"]
                       - scan["not_found"])
+        waiting_message = live.get("waiting_message") or ""
+        if scan["status"] == "running" and retrying \
+                and not waiting_message:
+            waiting_message = (
+                "SAFER is not answering right now, so this scan is "
+                "waiting and trying again on its own. Nothing is "
+                "lost. You can leave it running, or press Stop and "
+                "resume later.")
         summary = ""
         if scan["status"] in ("Completed", "Stopped"):
             mins, secs = divmod(int(elapsed or 0), 60)
@@ -4305,6 +4634,9 @@ def api_status():
                 summary += (" %d MCs are still waiting to retry. "
                             "Press Resume Scan and they will be "
                             "checked again." % retrying)
+        if scan.get("error_message"):
+            summary = scan["error_message"] + (
+                " " + summary if summary else "")
         return jsonify({
             "running": user["id"] in RUNNING_SCANS,
             "current": scan["checked"], "total": scan["total"],
@@ -4317,6 +4649,8 @@ def api_status():
             "census_skipped": census_skipped,
             "safer_calls": safer_calls,
             "next_retry_in": next_retry_in, "summary": summary,
+            "waiting_message": waiting_message,
+            "error_message": scan.get("error_message") or "",
             "start_mc": scan["start_mc"], "end_mc": scan["end_mc"],
             "status": scan["status"],
             "can_resume": scan["status"] in ("Paused", "Stopped"),
@@ -4395,9 +4729,11 @@ def api_start_scan():
         try:
             cur = conn.execute(
                 "INSERT INTO scans (user_id, scan_id, start_mc, end_mc, total,"
-                " started_at, min_pu, max_pu, commodity) VALUES (?,?,?,?,?,?,?,?,?)",
+                " started_at, min_pu, max_pu, commodity, cargo_types)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (user["id"], scan_id, start_mc, end_mc, end_mc - start_mc + 1,
-                 now_str(), min_pu, max_pu, commodity or None))
+                 now_str(), min_pu, max_pu, commodity or None,
+                 json.dumps(list(cargo_types))))
             conn.commit()
             scan_db_id = cur.lastrowid
         finally:
@@ -4473,18 +4809,30 @@ def api_resume_scan():
     # already running MAX_CONCURRENT_SCANS scans / Motus runs.
     if not _acquire_scan_slot():
         return jsonify({"ok": False, "error": SCAN_BUSY_MESSAGE}), 503
-    settings = get_settings(user["id"])
-    cargo_types = selected_cargo(settings)
-    # The paused scan keeps the Fleet Size range and the Commodity
-    # filter it started with.
+    # The paused scan keeps the cargo types, Fleet Size range and
+    # Commodity filter it started with, even if Settings changed
+    # in between. Older scans saved no cargo types, so those fall
+    # back to the current settings.
+    cargo_types = None
+    try:
+        saved_cargo = json.loads(scan.get("cargo_types") or "null")
+        if isinstance(saved_cargo, list) and saved_cargo:
+            cargo_types = tuple(
+                c for c in saved_cargo
+                if c in ("general", "fresh", "reefer")) or None
+    except (TypeError, ValueError):
+        cargo_types = None
+    if not cargo_types:
+        cargo_types = selected_cargo(get_settings(user["id"]))
     fleet = (scan.get("min_pu"), scan.get("max_pu"))
     commodity = scan.get("commodity") or None
     try:
         conn = store.connect()
         try:
+            _recompute_scan_counters(conn, scan)
             conn.execute(
                 "UPDATE scans SET status='running', started_at=?,"
-                " duration_seconds=0 WHERE id=?",
+                " duration_seconds=0, error_message=NULL WHERE id=?",
                 (now_str(), scan["id"]))
             conn.commit()
         finally:

@@ -3,8 +3,8 @@
 {% block auth %}
 <div class="auth-wrap">
   <div class="auth-card">
-    <img class="auth-logo logo-light" src="{{ url_for('static', filename='roadx-logo-light.png') }}" alt="RoadxSolutions">
-    <img class="auth-logo logo-dark" src="{{ url_for('static', filename='roadx-logo-dark.png') }}" alt="" aria-hidden="true">
+    <img class="auth-logo logo-light" src="{{ url_for('static', filename='roadx-logo-light.png', v='20261230') }}" alt="RoadxSolutions">
+    <img class="auth-logo logo-dark" src="{{ url_for('static', filename='roadx-logo-dark.png', v='20261230') }}" alt="" aria-hidden="true">
     <p class="text-center" id="auth-heading">Sign in to your dispatcher workspace</p>
     <p class="muted text-center" id="auth-subheading">Log in to scan MC numbers and see your carriers. New here? Press Sign Up below.</p>
     {% if error %}<div class="alert">{{ error }}</div>{% endif %}
@@ -109,5 +109,5 @@
     {% endif %}
   </div>
 </div>
-<script src="{{ url_for('static', filename='login.js', v='20261229') }}"></script>
+<script src="{{ url_for('static', filename='login.js', v='20261230') }}"></script>
 {% endblock %}

@@ -583,6 +583,9 @@ def parse_snapshot(html, mc_number):
         "cargo_carried": [],
         "cargo_categories": [],
         "raw_title": title,
+        "snapshot_ok": True,
+        "fetch_error": False,
+        "error": "",
     }
     if "RECORD NOT FOUND" in title.upper():
         rec["found"] = False
@@ -609,6 +612,33 @@ def parse_snapshot(html, mc_number):
         rec["mc_number"] = m.group(1)
     rec["phone"] = _field_value(fields, "Phone")
     rec["power_units"] = _field_value(fields, "Power Units")
+
+    # Sanity check. SAFER sometimes answers 200 with a block, captcha
+    # or maintenance page. That page has no snapshot fields, and the
+    # old code read it as "not authorized", a final skip that lost
+    # the carrier for good. A real snapshot, authorized or not,
+    # always carries the snapshot labels and a legal name. Anything
+    # else is a fetch failure, so the caller retries it and the MC
+    # waits in the retry queue instead of being skipped.
+    _labels = ("legal name", "entity type", "usdot status",
+               "usdot number", "operating authority status",
+               "mc/mx/ff number(s)", "physical address", "phone",
+               "power units")
+    _seen = sum(1 for label in _labels if label in fields)
+    _upper = (html or "").upper()
+    _block_page = any(phrase in _upper for phrase in (
+        "CAPTCHA", "VERIFY YOU ARE HUMAN", "ARE YOU A ROBOT",
+        "ACCESS DENIED", "TOO MANY REQUESTS",
+        "TEMPORARILY UNAVAILABLE", "UNDER MAINTENANCE",
+        "SERVICE UNAVAILABLE", "PLEASE TRY AGAIN LATER"))
+    if _block_page or _seen < 3 or not rec["legal_name"]:
+        rec["found"] = False
+        rec["snapshot_ok"] = False
+        rec["fetch_error"] = True
+        rec["error"] = ("SAFER sent a page that is not a carrier "
+                        "snapshot. It may be blocking requests or "
+                        "down for maintenance.")
+        return rec
 
     # Physical address: the TD holds "44 JADWIN RD<br> KINGSTON, OH 45644"
     #. Split on the line break so street / city / state stay separate.
@@ -781,8 +811,27 @@ def _attempt_outcome(kind, value, params):
     return kind, value, resp, err, timed_out
 
 
-def fetch_snapshot(identifier, param="MC_MX", delay=DELAY,
-                   direct_first=False, use_cache=True, cache_ttl=None):
+# Global SAFER concurrency cap. Scan workers, bulk lines and the
+# background auto recheck all call fetch_snapshot. Without one shared
+# cap they can run side by side and double the load on SAFER, which
+# is how an egress IP gets blocked. Scan, bulk and recheck fetches
+# (direct_first=False) share this semaphore. Single searches
+# (direct_first=True) stay outside it so a person searching by hand
+# is never stuck behind a scan. ROAD_SAFER_MAX_CONCURRENT tunes it.
+def _safer_max_concurrent():
+    try:
+        return max(1, min(40, int(os.environ.get(
+            "ROAD_SAFER_MAX_CONCURRENT", "20"))))
+    except (TypeError, ValueError):
+        return 20
+
+
+_SAFER_SEMAPHORE = threading.BoundedSemaphore(_safer_max_concurrent())
+
+
+def _fetch_snapshot_inner(identifier, param="MC_MX", delay=DELAY,
+                          direct_first=False, use_cache=True,
+                          cache_ttl=None):
     """Fetch one SAFER snapshot. Returns (record_dict, error_or_None).
 
     record_dict has the parse_snapshot shape plus fetch_error, error,
@@ -932,13 +981,29 @@ def fetch_snapshot(identifier, param="MC_MX", delay=DELAY,
                     if not running:
                         launch_next()
                     continue
+                rec = parse_snapshot(resp.text, identifier)
+                if rec.get("snapshot_ok") is False:
+                    # A 200 block or maintenance page is not an
+                    # answer. Treat it like a server error: back
+                    # off, try the next egress, and if every egress
+                    # gets the same page the MC waits in the retry
+                    # queue. It must never become a final skip.
+                    last_err = rec.get("error") or "Fetch error"
+                    _adaptive_backoff()
+                    if running:
+                        continue
+                    extend()
+                    if next_idx < len(attempts):
+                        if not launch_next():
+                            break
+                        continue
+                    _log.warning("SAFER fetch failed for %s %s: %s",
+                                 param, identifier, last_err)
+                    return _error_record(identifier, last_err), last_err
                 # First clean answer wins. Any hedge still running
                 # is abandoned; its outcome is never applied.
                 _cooldown_reset(_egress_key(kind, value))
                 _adaptive_success()
-                rec = parse_snapshot(resp.text, identifier)
-                rec["fetch_error"] = False
-                rec["error"] = ""
                 rec["rate_limited"] = False
                 rec["cooldown_rejected"] = False
                 if use_cache and rec.get("found"):
@@ -979,7 +1044,7 @@ def classify(rec, selected_cargo=("general", "fresh", "reefer")):
     Rule (transparent, unlike the original's undisclosed extra check):
       authorised for-hire carrier whose cargo matches a selected type.
     """
-    if rec.get("fetch_error"):
+    if rec.get("fetch_error") or rec.get("snapshot_ok") is False:
         return "Error", rec.get("error", "Fetch error"), False
     if not rec.get("found"):
         return "Not Found", "No SAFER record for this MC", False
@@ -1240,6 +1305,80 @@ def fetch_census_batch(mc_numbers):
                     and row["_docket_status"] == "A"):
                 out[mc] = row
     return out
+
+
+
+def fetch_census_by_dot(dot_numbers):
+    """One Socrata query for a batch of USDOT numbers.
+
+    Returns {dot_str: census_row}, or None when census is disabled,
+    cooling or the query failed. Bulk search uses this with
+    fetch_census_batch to learn whether a bare number is an MC, a
+    USDOT, both for the same carrier, or neither, so it makes one
+    SAFER call instead of two when census can tell."""
+    if not census_prefilter_enabled() or _census_cooling():
+        return None
+    dots = []
+    for d in dot_numbers:
+        d = str(d).strip().lstrip("0")
+        if d.isdigit() and d not in dots:
+            dots.append(d)
+    if not dots:
+        return {}
+    select = ",".join(
+        ["dot_number", "status_code", "legal_name", "dba_name", "phone",
+         "power_units", "phy_city", "phy_state", "phy_street", "carship",
+         "classdef"]
+        + ["docket%dprefix,docket%d,docket%d_status_code" % (n, n, n)
+           for n in (1, 2, 3)]
+        + list(CENSUS_CARGO_FIELDS))
+    headers = {"Accept": "application/json"}
+    token = os.environ.get("ROAD_SOCRATA_APP_TOKEN", "").strip()
+    if token:
+        headers["X-App-Token"] = token
+    try:
+        resp, _err, timed_out = _request_with_deadline(
+            lambda: _http_get(CENSUS_URL, params={
+                "$select": select,
+                "$where": "dot_number in (%s)" % ",".join(dots),
+                "$limit": str(len(dots) * 3),
+            }, headers=headers,
+              timeout=(CENSUS_CONNECT_TIMEOUT, 10)),
+            deadline=12)
+    except Exception:
+        resp, timed_out = None, False
+    if timed_out or resp is None or resp.status_code != 200:
+        _log.warning("Census USDOT query failed (%s); "
+                     "bulk falls back to SAFER",
+                     "timeout" if timed_out else
+                     getattr(resp, "status_code", "network error"))
+        _census_trip_cooldown()
+        return None
+    try:
+        rows = resp.json()
+    except Exception:
+        _census_trip_cooldown()
+        return None
+    wanted = set(dots)
+    out = {}
+    for row in rows if isinstance(rows, list) else []:
+        dot = str(row.get("dot_number") or "").strip().lstrip("0")
+        if dot in wanted and dot not in out:
+            out[dot] = row
+    return out
+
+
+def census_row_mc_numbers(row):
+    """MC numbers on a census row, from any docket slot."""
+    mcs = []
+    if not row:
+        return mcs
+    for n in (1, 2, 3):
+        if (row.get("docket%dprefix" % n) or "").upper() == "MC":
+            mc = str(row.get("docket%d" % n) or "").strip().lstrip("0")
+            if mc.isdigit() and mc not in mcs:
+                mcs.append(mc)
+    return mcs
 
 
 def _census_cargo(row):
@@ -1613,6 +1752,43 @@ def _fetch_inspections_live(dot):
         finally:
             pool.shutdown(wait=False)
     return {"total": len(rows), "types": types, "vehicles": vehicles}
+
+
+def fetch_snapshot(identifier, param="MC_MX", delay=DELAY,
+                   direct_first=False, use_cache=True, cache_ttl=None):
+    """Fetch one SAFER snapshot under the global concurrency cap.
+
+    When every slot is busy the fetch waits its turn. If it cannot
+    get a slot in time it returns a rate limited result, so scans
+    and bulk lines wait and retry instead of piling onto SAFER."""
+    if direct_first:
+        return _fetch_snapshot_inner(
+            identifier, param=param, delay=delay,
+            direct_first=direct_first, use_cache=use_cache,
+            cache_ttl=cache_ttl)
+    # Cached answers cost no SAFER request, so they need no slot.
+    if use_cache:
+        cached = _snapshot_cache_get((param, str(identifier)),
+                                     ttl=cache_ttl)
+        if cached is not None:
+            return cached, None
+    if not _SAFER_SEMAPHORE.acquire(timeout=SAFER_TOTAL_BUDGET):
+        err = ("SAFER checks are all busy right now. "
+               "This check will be tried again.")
+        rec = _error_record(identifier, err)
+        rec["rate_limited"] = True
+        rec["cooldown_rejected"] = True
+        return rec, err
+    try:
+        return _fetch_snapshot_inner(
+            identifier, param=param, delay=delay,
+            direct_first=direct_first, use_cache=use_cache,
+            cache_ttl=cache_ttl)
+    finally:
+        try:
+            _SAFER_SEMAPHORE.release()
+        except ValueError:
+            pass
 
 
 def check_mc(mc_number, selected_cargo=("general", "fresh", "reefer"), delay=DELAY,

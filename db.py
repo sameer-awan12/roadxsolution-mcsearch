@@ -73,7 +73,9 @@ CREATE TABLE IF NOT EXISTS scans (
     census_skipped INTEGER NOT NULL DEFAULT 0,
     safer_calls INTEGER NOT NULL DEFAULT 0,
     provisional INTEGER NOT NULL DEFAULT 0,
-    retrying INTEGER NOT NULL DEFAULT 0
+    retrying INTEGER NOT NULL DEFAULT 0,
+    cargo_types TEXT,
+    error_message TEXT
 );
 CREATE TABLE IF NOT EXISTS carriers (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -158,7 +160,8 @@ CREATE TABLE IF NOT EXISTS motus_runs (
     created_at TEXT NOT NULL,
     finished_at TEXT,
     safer_calls INTEGER NOT NULL DEFAULT 0,
-    retrying INTEGER NOT NULL DEFAULT 0
+    retrying INTEGER NOT NULL DEFAULT 0,
+    error_message TEXT
 );
 -- Checks that could not finish yet. A scan MC that SAFER cannot
 -- answer right now waits here with the reason and the next retry
@@ -401,6 +404,19 @@ def init_db():
                 conn.execute(
                     "ALTER TABLE %s ADD COLUMN %s"
                     " INTEGER NOT NULL DEFAULT 0" % (table, col))
+        # Migration: the cargo types a scan started with, saved on
+        # the scan so Resume uses the same settings even if the
+        # user changed Settings in between. error_message holds a
+        # plain words reason when a scan stops on an unexpected
+        # problem, so the dashboard can say what happened.
+        for table, col in (("scans", "cargo_types"),
+                           ("scans", "error_message"),
+                           ("motus_runs", "error_message")):
+            cols = [r[1] for r in conn.execute(
+                "PRAGMA table_info(%s)" % table).fetchall()]
+            if col not in cols:
+                conn.execute(
+                    "ALTER TABLE %s ADD COLUMN %s TEXT" % (table, col))
         conn.commit()
 
     finally:
