@@ -1,3 +1,5 @@
+<p align="center"><img src="roadxsolutions-logo.jpg" alt="RoadXSolutions logo" width="420"></p>
+
 # RoadxSolution-mcsearch
 
 A standalone, deployable copy of the TSS MC-scanning dispatcher dashboard
