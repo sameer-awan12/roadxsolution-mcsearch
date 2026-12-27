@@ -2,22 +2,22 @@
 {% block title %}{{ title }}{% endblock %}
 {% block content %}
 <div class="hero"><h1>{{ title }}</h1>
-<p>These are the good ones — authorised carriers with matching cargo. Ready to call.</p>
-<p class="next">What to do: tap a name, MC, DOT or phone number to copy it, then call. Tap View to see the carrier's full details. Tap the ★ star to save a carrier to Saved MCs.</p>
-<p class="muted">{% if pages > 1 %}Showing {{ rows|length }} of {{ total }} carriers — page {{ page }} of {{ pages }}.{% else %}Showing {{ rows|length }} carriers.{% endif %}</p></div>
+<p>These carriers are authorised and their cargo matches. They are ready to call.</p>
+<p class="next">Tap a name, MC, DOT or phone number to copy it. Then call. Tap View for full details. Tap the star to save a carrier.</p>
+<p class="muted">{% if pages > 1 %}Showing {{ rows|length }} of {{ total }} carriers. Page {{ page }} of {{ pages }}.{% else %}Showing {{ rows|length }} carriers.{% endif %}</p></div>
 
 <div class="card">
   <form method="get" id="qualified-filter">
   {% if f.scan_id %}<input type="hidden" name="scan_id" value="{{ f.scan_id }}">
-  <p class="notice">Showing carriers from scan {{ f.scan_id }} — <a href="{{ url_for('history') }}">back to Scan History</a> · <a href="{{ request.path }}">show all</a></p>{% endif %}
+  <p class="notice">Showing carriers from scan {{ f.scan_id }}. <a href="{{ url_for('history') }}">back to Scan History</a> · <a href="{{ request.path }}">show all</a></p>{% endif %}
   <div class="form-row">
-    <div><label>Search — name, MC, phone or city</label><input type="text" name="q" value="{{ f.q }}" placeholder="Name, MC, phone, city"></div>
-    <div><label>State — where the carrier is based</label>
+    <div><label>Search. Name, MC, phone or city</label><input type="text" name="q" value="{{ f.q }}" placeholder="Name, MC, phone, city"></div>
+    <div><label>State. Where the carrier is based</label>
       <select name="state"><option value="">All states</option>
       {% for s in states %}<option value="{{ s }}" {% if f.state==s %}selected{% endif %}>{{ s }}</option>{% endfor %}
       </select>
     </div>
-    <div><label>Cargo — what the truck hauls</label>
+    <div><label>Cargo. What the truck hauls</label>
       <select name="cargo">
         <option value="">All cargo</option>
         <option value="general" {% if f.cargo=='general' %}selected{% endif %}>General Freight</option>
@@ -38,12 +38,12 @@
     <div><label>&nbsp;</label><a class="btn secondary" href="{{ export_url }}">Export CSV ({{ total }} carriers)</a></div>
   </div>
   <div class="commodity-filter">
-    <span class="commodity-label">Commodities — pick any (carriers hauling any of them show up)</span>
+    <span class="commodity-label">Commodities. Pick any (carriers hauling any of them show up)</span>
     <div class="chip-select">
       {% for c in commodities %}
       <label class="chip-check {% if c in f.commodities %}on{% endif %}">
         <input type="checkbox" name="commodity" value="{{ c }}" {% if c in f.commodities %}checked{% endif %}>
-        <span>{{ c }}{% if commodity_trucks and commodity_trucks.get(c) %} — {{ commodity_trucks[c] }}{% endif %}</span>
+        <span>{{ c }}{% if commodity_trucks and commodity_trucks.get(c) %}: {{ commodity_trucks[c] }}{% endif %}</span>
       </label>
       {% endfor %}
     </div>
@@ -99,12 +99,12 @@
 {% if not rows %}
 <div class="empty-state">
   <h3>No carriers here yet</h3>
-  <p>Run a scan on the MC Scanner page, or a Motus run — the good carriers will show up here, ready to call.</p>
+  <p>Run a scan on the MC Scanner page, or a Motus run. The good carriers will show up here, ready to call.</p>
   <a class="btn" href="{{ url_for('dashboard') }}">Go to MC Scanner</a>
   <a class="btn secondary" href="{{ url_for('carrier_search') }}">Search a carrier</a>
 </div>
 {% endif %}
 </div>
 
-<script src="{{ url_for('static', filename='qualified.js', v='20261227') }}"></script>
+<script src="{{ url_for('static', filename='qualified.js', v='20261228') }}"></script>
 {% endblock %}

@@ -15,8 +15,8 @@ function applyTheme(t) {
     if (icon) icon.textContent = t === 'dark' ? '☀' : '☾';
     if (label) label.textContent = t === 'dark' ? 'Light' : 'Dark';
     var hint = t === 'dark'
-      ? 'Dark theme is on — switch to light theme'
-      : 'Light theme is on — switch to dark theme';
+      ? 'Dark theme is on. Switch to light theme'
+      : 'Light theme is on. Switch to dark theme';
     b.title = hint;
     b.setAttribute('aria-label', hint);
     b.setAttribute('aria-pressed', t === 'dark' ? 'true' : 'false');
@@ -103,7 +103,7 @@ document.addEventListener('keydown', function (e) {
   }
 });
 
-/* Generic confirm: any <form data-confirm="..."> asks before submitting. */
+/* Generic confirm: any <form data-confirm=".."> asks before submitting. */
 document.addEventListener('submit', function (e) {
   var form = e.target;
   if (form && form.matches && form.matches('form[data-confirm]')) {

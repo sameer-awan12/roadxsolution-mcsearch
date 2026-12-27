@@ -2,8 +2,8 @@
 {% block title %}Pickup Lines{% endblock %}
 {% block content %}
 <div class="hero"><h1>Pickup Lines</h1>
-<p>Short lines to start a call — pick one, tap Copy, then say it on the phone.</p>
-<p class="next">What to do: pick a category, or search for a word like “Monday”. A line can sit in more than one category — e.g. a Monday-morning reefer line shows under Monday, Morning and Reefer.</p></div>
+<p>Short lines to start a call. Pick one, tap Copy, then say it on the phone.</p>
+<p class="next">What to do: pick a category, or search for a word like “Monday”. A line can sit in more than one category. E.g. a Monday-morning reefer line shows under Monday, Morning and Reefer.</p></div>
 <div class="card">
   <div class="mb-12">
     <a class="btn {% if not category %}secondary{% endif %} small" href="{{ url_for('pickup_lines') }}">All</a>
@@ -13,7 +13,7 @@
   </div>
   <form method="get" class="form-row">
     {% if category %}<input type="hidden" name="category" value="{{ category }}">{% endif %}
-    <div><label>Search lines — type a word, e.g. Monday</label><input type="text" name="q" value="{{ q }}" placeholder="Search lines…"></div>
+    <div><label>Search lines. Type a word, e.g. Monday</label><input type="text" name="q" value="{{ q }}" placeholder="Search lines…"></div>
     <div><label>&nbsp;</label><button class="btn" type="submit">Search</button></div>
   </form>
 </div>
@@ -42,10 +42,10 @@
 {% if user.is_admin %}
 <div class="card">
   <h2>Add a Pickup Line</h2>
-  <p class="owner-note">Owner only. Pick every category the line fits — e.g. a Monday-morning reefer line gets Monday, Morning and Reefer.</p>
+  <p class="owner-note">Owner only. Pick every category the line fits. E.g. a Monday-morning reefer line gets Monday, Morning and Reefer.</p>
   <form method="post" action="{{ url_for('add_pickup_line') }}">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-    <div><label>Line — what to say on the call</label><input type="text" name="line" maxlength="500" placeholder="Hi, this is Zack…" class="w-full"></div>
+    <div><label>Line. What to say on the call</label><input type="text" name="line" maxlength="500" placeholder="Hi, this is Zack…" class="w-full"></div>
     {% for group, cats in category_groups %}
     <div class="mt-10"><b>{{ group }}</b><br>
       {% for c in cats %}
@@ -57,5 +57,5 @@
   </form>
 </div>
 {% endif %}
-<script src="{{ url_for('static', filename='pickup_lines.js', v='20261227') }}"></script>
+<script src="{{ url_for('static', filename='pickup_lines.js', v='20261228') }}"></script>
 {% endblock %}

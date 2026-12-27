@@ -2,7 +2,7 @@
 {% block title %}Cargo Type Guide{% endblock %}
 {% block content %}
 <div class="hero"><h1>Cargo Type Guide</h1>
-<p>Pick a truck type and see the commodities it hauls — tap a commodity to see the qualified carriers that haul it.</p>
+<p>Pick a truck type and see the commodities it hauls. Tap a commodity to see the qualified carriers that haul it.</p>
 <p class="next">What to do: choose a truck below, then tap any commodity to open those carriers.</p></div>
 <div class="card">
   <p>
@@ -14,7 +14,7 @@
 </div>
 {% if equipment %}
 <div class="card">
-  <h2>{{ equipment }} — {{ guide[equipment]|length }} commodities</h2>
+  <h2>{{ equipment }} ({{ guide[equipment]|length }} commodities)</h2>
   <p>
     {% for c in guide[equipment] %}
     <a class="btn secondary small commodity-link" href="{{ url_for('qualified', commodity=c) }}">{{ c }}</a>
@@ -24,7 +24,7 @@
 {% else %}
 {% for eq in equipment_list %}
 <div class="card">
-  <h2>{{ eq }} — {{ guide[eq]|length }} commodities</h2>
+  <h2>{{ eq }} ({{ guide[eq]|length }} commodities)</h2>
   <p>
     {% for c in guide[eq] %}
     <a class="btn secondary small commodity-link" href="{{ url_for('qualified', commodity=c) }}">{{ c }}</a>

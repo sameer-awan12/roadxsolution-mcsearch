@@ -26,14 +26,14 @@ function showTab(which) {
 document.querySelectorAll('[data-tab]').forEach(function (btn) {
   btn.addEventListener('click', function () { showTab(btn.dataset.tab); });
 });
-/* The public header links "Sign Up" to /login?tab=signup — open that
+/* The public header links "Sign Up" to /login?tab=signup. Open that
    tab on load so the link lands on the sign-up form, not the login form. */
 (function () {
   var params = new URLSearchParams(window.location.search);
   if (params.get('tab') === 'signup') showTab('signup');
 })();
 /* Show/hide password toggle (login + sign-up panes). No inline handlers:
-   the button sits in .pw-wrap next to its input. */
+   the button sits in.pw-wrap next to its input. */
 document.querySelectorAll('.pw-toggle').forEach(function (btn) {
   btn.addEventListener('click', function () {
     var input = btn.parentElement && btn.parentElement.querySelector('input');

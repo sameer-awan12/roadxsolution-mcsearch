@@ -3,7 +3,7 @@
 One file (data/roadx.db). Created on first run; schema is idempotent.
 Note: on Render's free tier the filesystem is ephemeral, so data resets
 when the service restarts or redeploys. That is a free-tier limit, not a
-bug — attach a persistent disk or a hosted database for durable storage.
+bug. Attach a persistent disk or a hosted database for durable storage.
 """
 import os
 import sqlite3
@@ -171,6 +171,8 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 CREATE INDEX IF NOT EXISTS idx_carriers_user_mc ON carriers(user_id, mc_number);
 CREATE INDEX IF NOT EXISTS idx_carriers_user_source ON carriers(user_id, source);
+CREATE INDEX IF NOT EXISTS idx_carriers_user_source_mc ON carriers(user_id, source, mc_number);
+CREATE INDEX IF NOT EXISTS idx_check_hist_user_checked ON check_history(user_id, checked_at);
 CREATE INDEX IF NOT EXISTS idx_scan_log_user_scan ON scan_log(user_id, scan_id);
 CREATE INDEX IF NOT EXISTS idx_check_hist_user_mc ON check_history(user_id, mc_number);
 CREATE INDEX IF NOT EXISTS idx_scans_user ON scans(user_id);
@@ -216,7 +218,7 @@ CREATE TABLE IF NOT EXISTS otp_failures (
 );
 -- Signup email verification: a new account is created ONLY after the
 -- user proves they own the email with a 6-digit code. The pending
--- signup (username + hashed password) lives here until verified — no
+-- signup (username + hashed password) lives here until verified. No
 -- user row exists before then. Codes are stored HASHED, 10-minute
 -- expiry, single-use; only the newest live code per email works.
 CREATE TABLE IF NOT EXISTS pending_signups (
@@ -260,8 +262,16 @@ def connect():
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA journal_mode=WAL")
+        # WAL + synchronous=NORMAL: commits fsync the WAL far less
+        # often (scan writes commit per MC) while keeping the DB
+        # consistent; only an OS crash/power loss can lose the last
+        # transactions, never corrupt. temp_store/cache keep sort and
+        # index work in RAM on the small free-tier instance.
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA cache_size=-8000")
     except sqlite3.Error:
-        pass  # e.g. read-only or in-memory DBs — journal mode is best-effort
+        pass  # e.g. read-only or in-memory DBs. Pragmas are best-effort
     return conn
 
 
@@ -280,8 +290,7 @@ def init_db():
         if "totp_secret" not in cols:
             conn.execute("ALTER TABLE users ADD COLUMN totp_secret TEXT")
         # Migration for the owner block: 1 = the admin ended this
-        # user's access. Blocked users keep their data and plan —
-        # only access is disabled — so unblock restores them fully.
+        # user's access. Blocked users keep their data and plan.         # only access is disabled. So unblock restores them fully.
         if "blocked" not in cols:
             conn.execute("ALTER TABLE users ADD COLUMN"
                          " blocked INTEGER NOT NULL DEFAULT 0")
@@ -321,7 +330,7 @@ def init_db():
         if "commodity" not in scan_cols:
             conn.execute("ALTER TABLE scans ADD COLUMN commodity TEXT")
         # Migration (2026-12-10, H1): password_resets.code held
-        # PLAINTEXT reset codes — replaced by code_hash. Any live
+        # PLAINTEXT reset codes. Replaced by code_hash. Any live
         # plaintext code is invalidated (the user re-requests and the
         # admin generates a fresh shown-once code) and the old values
         # are blanked so no plaintext code survives in the database.

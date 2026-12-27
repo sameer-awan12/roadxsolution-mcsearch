@@ -2,7 +2,7 @@
 {% block title %}{{ title }}{% endblock %}
 {% block content %}
 <div class="hero"><h1>{{ title }}</h1>
-<p>Paste USDOT numbers from a Motus register or AuthHist listing — each one is checked live against SAFER, the same way a scan checks MCs.</p>
+<p>Paste USDOT numbers from a Motus register or AuthHist listing. Each one is checked live against SAFER, the same way a scan checks MCs.</p>
 <p class="next">What to do: paste the numbers below and press Search. The good ones will appear on the Qualified page.</p>
 <div class="steps">
   <div class="step"><b class="num">1</b> Paste USDOT numbers</div>
@@ -14,9 +14,9 @@
 <div class="card">
   <form method="post">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-    <label>Paste USDOT numbers — one per line, or comma / space separated</label>
-    <textarea name="usdots" rows="6" placeholder="4218222&#10;4236233&#10;..."></textarea>
-    <div class="field-hint">Tip: most brand-new applications will still be pending / not authorised — that is normal.</div>
+    <label>Paste USDOT numbers. One per line, or comma / space separated</label>
+    <textarea name="usdots" rows="6" placeholder="4218222&#10;4236233&#10;.."></textarea>
+    <div class="field-hint">Tip: most brand-new applications will still be pending / not authorised. That is normal.</div>
     <div class="mt-14">
       <button class="btn" type="submit" {% if running %}disabled{% endif %}>Search</button>
       <button class="btn secondary" type="button" id="btn-stop-motus" {% if not running %}disabled{% endif %}>Stop</button>
@@ -32,14 +32,14 @@
 </div>
 
 <div class="card">
-  <h2>Live Log — Showing latest 25</h2>
+  <h2>Live Log (latest 25)</h2>
   <div class="table-wrap"><table>
     <thead><tr><th>MC</th><th>Status</th><th>Entity</th><th>PU</th><th>Cargo</th><th>Checked At</th><th>Note</th></tr></thead>
     <tbody id="log-body">
       {% for r in log %}
       <tr><td>MC-{{ r.mc_number }}</td><td>{{ r.status }}</td><td>{{ r.entity }}</td><td>{{ r.power_units }}</td><td>{{ r.cargo }}</td><td>{{ r.checked_at }}</td><td>{{ r.note }}</td></tr>
       {% else %}
-      <tr><td colspan="7" class="empty">No checks yet — paste USDOT numbers above and press Search.</td></tr>
+      <tr><td colspan="7" class="empty">No checks yet. Paste USDOT numbers above and press Search.</td></tr>
       {% endfor %}
     </tbody>
   </table></div>
@@ -53,11 +53,11 @@
     {% for r in runs %}
       <tr><td>{{ r.created_at }}</td><td>{{ r.label }}</td><td>{{ r.total }}</td><td>{{ r.checked }}</td><td>{{ r.qualified }}</td><td>{{ r.errors }}</td><td>{{ r.status }}</td></tr>
     {% else %}
-      <tr><td colspan="7" class="empty">No runs yet — your first Motus run will show up here.</td></tr>
+      <tr><td colspan="7" class="empty">No runs yet. Your first Motus run will show up here.</td></tr>
     {% endfor %}
     </tbody>
   </table></div>
 </div>
 
-<script src="{{ url_for('static', filename='motus.js', v='20261227') }}"></script>
+<script src="{{ url_for('static', filename='motus.js', v='20261228') }}"></script>
 {% endblock %}

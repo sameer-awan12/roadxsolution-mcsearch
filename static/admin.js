@@ -10,7 +10,7 @@ document.querySelectorAll('.access-btn').forEach(function (btn) {
 function openAccessModal(uid, username, plan, ends) {
   document.getElementById('access-user-id').value = uid;
   document.getElementById('access-username').textContent = username;
-  document.getElementById('access-current').textContent = plan + ' — ends ' + ends;
+  document.getElementById('access-current').textContent = plan + '. Ends ' + ends;
   document.getElementById('access-modal').classList.add('open');
 }
 function closeAccessModal() {

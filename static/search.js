@@ -2,7 +2,7 @@
    Copy-all-details, and bulk CSV/JSON downloads.
    copyText/copyPhone live in app.js and are wired there by delegation. */
 
-/* Search placeholder follows the selected search type — every sample is zeros. */
+/* Search placeholder follows the selected search type. Every sample is zeros. */
 var SEARCH_PH = {auto: '000000, (000) 000-0000', mc: '000000', usdot: '000000', phone: '(000) 000-0000', email: '000000@000000.com', name: '000000'};
 (function () {
   var sel = document.getElementById('stype');
@@ -46,7 +46,7 @@ document.querySelectorAll('.copy-all-btn').forEach(function (btn) {
 });
 
 function bulkRows() {
-  /* Same table data as downloadBulkCsv, as objects — shared by CSV + JSON. */
+  /* Same table data as downloadBulkCsv, as objects. Shared by CSV + JSON. */
   var rows = [];
   document.querySelectorAll('#bulk-table tbody tr').forEach(function (tr) {
     var cells = [];

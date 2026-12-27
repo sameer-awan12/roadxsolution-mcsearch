@@ -1,4 +1,4 @@
-// Cloudflare Worker relay for FMCSA SAFER — free tier (100k req/day).
+// Cloudflare Worker relay for FMCSA SAFER. Free tier (100k req/day).
 //
 // WHY: SAFER answers HTTP 403 to the IP address Render gives this site
 // (verified live 2026-11-22: every search 403s from Render while the
@@ -16,13 +16,13 @@
 //      this file -> Save and Deploy. Note the worker URL, e.g.
 //      https://roadx-safer.<your-subdomain>.workers.dev
 //   3. Render dashboard -> service roadxsolutions -> Environment, add
-//      ONE relay:  ROAD_SAFER_RELAY_URL = https://roadx-safer.<...>.workers.dev
+//      ONE relay:  ROAD_SAFER_RELAY_URL = https://roadx-safer.<..>.workers.dev
 //      or SEVERAL relays (comma-separated, no trailing slashes):
-//      ROAD_SAFER_RELAY_URLS = https://relay1...,https://relay2...
+//      ROAD_SAFER_RELAY_URLS = https://relay1..,https://relay2..
 //      then redeploy. Single searches still try direct first; scans
 //      try proxies -> direct -> relays, skipping any blocked IP.
 //
-// RELAY SECRET (do this, in this order — no step breaks the site):
+// RELAY SECRET (do this, in this order. No step breaks the site):
 //   a. Deploy the new app code and this Worker file first, with NO
 //      secret set anywhere. Everything keeps working as before.
 //   b. Set ROAD_RELAY_SECRET in the Render dashboard (Environment)
@@ -39,7 +39,7 @@
 //   direct/proxy paths keep working).
 //
 // SAFETY: only /query.asp is forwarded, only GET, and only to
-// safer.fmcsa.dot.gov — this cannot be used as a general-purpose
+// safer.fmcsa.dot.gov. This cannot be used as a general-purpose
 // proxy. The Worker sees only public MC/USDOT numbers, no logins,
 // no credentials, no carrier data from the site's database.
 //
@@ -60,7 +60,7 @@ const HEADERS = {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    // Only the SAFER snapshot endpoint, only GET — nothing else.
+    // Only the SAFER snapshot endpoint, only GET. Nothing else.
     if (request.method !== "GET" || url.pathname !== "/query.asp") {
       return new Response("Not found", { status: 404 });
     }

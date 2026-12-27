@@ -57,7 +57,7 @@ BACKOFF = (5, 15, 30)  # seconds per retry on 429/503/5xx or network error
 #   ROAD_SAFER_RELAY_URLS=https://relay1.example,https://relay2.example
 # The older single ROAD_SAFER_RELAY_URL still works; when both are set
 # both are used, de-duplicated. IMPORTANT: relays only add IPs when each
-# runs on a different service/account — several relays on the same
+# runs on a different service/account. Several relays on the same
 # account/egress still share one IP and get blocked together.
 # Read per call so tests / a dashboard env change need no reimport.
 
@@ -100,7 +100,7 @@ def _relay_headers():
     secret the Worker checks (X-Roadx-Relay-Secret), when
     ROAD_RELAY_SECRET is set in the environment. When unset, no secret
     header is sent, so an older plain Worker (no secret configured)
-    keeps working — set the same secret on the app and on every relay
+    keeps working. Set the same secret on the app and on every relay
     Worker to stop anyone who learns a relay URL from burning its
     free quota. The secret is never committed to the repo."""
     headers = dict(HEADERS)
@@ -116,15 +116,15 @@ def _relay_headers():
 # IP answers HTTP 403/429. Without a cooldown the scan kept hammering
 # the blocked IP, every remaining MC was recorded as an Error, and the
 # block only got longer. Now a 403/429 trips a cooldown for THAT egress
-# only (direct / each relay / each proxy; exponential base, 2x, 4x, ...
+# only (direct / each relay / each proxy; exponential base, 2x, 4x,..
 # capped): fetches skip cooling egresses and try the next IP, and only
 # when every egress is cooling does a scan/bulk fetch return a
-# rate_limited error immediately WITHOUT touching SAFER — the scan
+# rate_limited error immediately WITHOUT touching SAFER. The scan
 # engine then pauses and retries those MCs after the cooldown instead
 # of recording them as Errors (see app.run_scan). A successful SAFER
 # answer resets that egress's strike count. Single searches
-# (direct_first=True) are exempt from the entry check — one explicit
-# user search still tries direct + relays and fails fast — but their
+# (direct_first=True) are exempt from the entry check. One explicit
+# user search still tries direct + relays and fails fast. But their
 # 403/429 still trips the cooldown for the scans. Tune / shrink in
 # tests with ROAD_SAFER_COOLDOWN_BASE / ROAD_SAFER_COOLDOWN_MAX (seconds,
 # read per trip so tests can set tiny values without reimporting).
@@ -204,7 +204,7 @@ def clear_cooldown():
 # thread-safe; we send no cookies, so sharing across scan workers is
 # safe). The pool is sized well past the scan worker count so an
 # abandoned hung attempt (see _request_with_deadline) cannot starve it.
-# Tests stub requests.get — honour a replaced requests.get so those
+# Tests stub requests.get. Honour a replaced requests.get so those
 # doubles keep working; production always uses the pooled session.
 _ORIGINAL_REQUESTS_GET = requests.get
 _SESSION = None
@@ -240,7 +240,7 @@ def _http_get(url, **kwargs):
 # the attempt fails fast instead of stalling the request.
 # Per-attempt deadline + whole-call budget for SAFER snapshot/name
 # fetches: a single lookup can then take at most ~20 s, and an auto-mode
-# search (USDOT + MC) at most ~40 s — both well under the 120 s
+# search (USDOT + MC) at most ~40 s. Both well under the 120 s
 # gunicorn timeout. Census (owner name) is a single call, capped at 10 s.
 SAFER_CONNECT_TIMEOUT = 5    # requests (connect, read) tuple, first defence
 SAFER_READ_TIMEOUT = 20
@@ -275,15 +275,14 @@ def _request_with_deadline(fn, deadline):
     if "error" in box:
         return None, box["error"], False
     if "result" not in box:
-        # Thread ended without a result (e.g. killed by SystemExit) —
-        # treat it as a failure, never as a success.
+        # Thread ended without a result (e.g. killed by SystemExit).         # treat it as a failure, never as a success.
         return None, RuntimeError("request thread ended without a result"), False
     return box["result"], None, False
 
 # --- proxies -------------------------------------------------------------
 # No free proxy list: the unauthenticated ProxyScrape feed was a trust
 # exposure and the pool was empty in practice anyway, so scans already
-# go direct — the fetch only cost ~0.6 s per load to re-validate.
+# go direct. The fetch only cost ~0.6 s per load to re-validate.
 # ROAD_PROXIES (comma-separated http://host:port) still pins proxies
 # explicitly; otherwise every fetch is direct.
 PROXY_CACHE_TTL = 600  # seconds
@@ -293,7 +292,7 @@ _PROXY_POOL = {"list": [], "fetched_at": 0.0, "idx": 0,
 # --- proxy health-check ---------------------------------------------------
 # Env-provided proxies (ROAD_PROXIES) are probed once (in parallel,
 # hard-budgeted) and only proxies that answer fast are kept, fastest
-# first — a dead paid proxy must not stall a search. Validation runs
+# first. A dead paid proxy must not stall a search. Validation runs
 # at most once per PROXY_CACHE_TTL, and a direct-first search never
 # pays for it on the happy path (the pool is only loaded after direct
 # fails).
@@ -309,7 +308,7 @@ PROXY_VALIDATION_BUDGET = 10   # hard seconds for the whole validation
 def _probe_proxy(proxy):
     """One probe: GET a tiny HTTPS page through `proxy`. Returns
     (proxy, latency_seconds) when the proxy answers, else None.
-    Any HTTP response counts — even a 4xx proves the proxy works."""
+    Any HTTP response counts. Even a 4xx proves the proxy works."""
     t0 = time.monotonic()
 
     def _get():
@@ -363,11 +362,11 @@ def _validate_proxies(proxies):
 
 def _load_proxies():
     """Proxy list: ROAD_PROXIES env (comma-separated http://host:port)
-    only — there is no free-list fallback. The fresh list is
+    only. There is no free-list fallback. The fresh list is
     health-checked once per PROXY_CACHE_TTL (see _validate_proxies)
-    and cached — callers only ever see proxies that answered fast.
+    and cached. Callers only ever see proxies that answered fast.
     Returns [] when proxies are disabled (ROAD_NO_PROXY=1) or none
-    could be loaded/validated — callers then fetch direct."""
+    could be loaded/validated. Callers then fetch direct."""
     if os.environ.get("ROAD_NO_PROXY") == "1":
         return []
     now = time.time()
@@ -380,7 +379,7 @@ def _load_proxies():
         raw = [p.strip() for p in env.split(",") if p.strip()]
     # Health-check the fresh list (bounded, ~10 s max): dead/slow
     # proxies never reach the rotation. An empty result just means
-    # "fetch direct" — callers already handle that.
+    # "fetch direct". Callers already handle that.
     good = _validate_proxies(raw) if raw else []
     with _PROXY_POOL["lock"]:
         _PROXY_POOL["list"] = good
@@ -403,28 +402,28 @@ def _next_proxy(proxies):
 # 15-minute TTL, keyed by (param, identifier), max 1,000 entries with
 # oldest-first eviction (dict insertion order; a hit moves its key to
 # the end, so the cache is roughly LRU). ONLY successful, found records
-# are cached — errors and "not found" answers are never cached (a
+# are cached. Errors and "not found" answers are never cached (a
 # not-found MC may be registered later; an error may clear on retry).
-# SCANS NEVER USE THE CACHE: run_scan / run_motus must always fetch
-# live SAFER data, so app.py passes use_cache=False explicitly
-# (_safe_check_mc / _safe_check_usdot) — a scan that reused cached
-# data would silently miss carriers whose authority changed.
+# Scans use a SHORTER cache TTL (app.py ROAD_SCAN_CACHE_TTL, default
+# 600 s, 0 = off): a repeat scan minutes later reuses found records
+# instead of re-hammering SAFER, at the price that an authority change
+# inside that window is seen on the next scan after expiry.
 SNAPSHOT_CACHE_TTL = 900   # seconds (15 minutes)
 SNAPSHOT_CACHE_MAX = 1000
 _SNAPSHOT_CACHE = {}       # (param, identifier) -> (fetched_at, record)
 _SNAPSHOT_CACHE_LOCK = threading.Lock()
 
 
-def _snapshot_cache_get(key):
+def _snapshot_cache_get(key, ttl=None):
     """Cached record for `key`, or None (miss / stale entry dropped).
-    Returns a deep copy — callers mutate records (status, notes), and
+    Returns a deep copy. Callers mutate records (status, notes), and
     the cached copy must stay pristine."""
     with _SNAPSHOT_CACHE_LOCK:
         entry = _SNAPSHOT_CACHE.get(key)
         if entry is None:
             return None
         fetched_at, rec = entry
-        if time.monotonic() - fetched_at > SNAPSHOT_CACHE_TTL:
+        if time.monotonic() - fetched_at > (SNAPSHOT_CACHE_TTL if ttl is None else ttl):
             del _SNAPSHOT_CACHE[key]
             return None
         # Hit: move to the end so eviction drops the least-recently-used.
@@ -433,7 +432,7 @@ def _snapshot_cache_get(key):
 
 
 def _snapshot_cache_put(key, rec):
-    """Store a successful, found record (deep copy — the caller's rec
+    """Store a successful, found record (deep copy. The caller's rec
     is mutated after this returns). Evicts the oldest entry when full."""
     with _SNAPSHOT_CACHE_LOCK:
         if key in _SNAPSHOT_CACHE:
@@ -445,7 +444,7 @@ def _snapshot_cache_put(key, rec):
 
 def clear_snapshot_cache():
     """Empty the snapshot cache (tests; also handy after a SAFER outage
-    if stale data is ever suspected — a restart clears it too)."""
+    if stale data is ever suspected. A restart clears it too)."""
     with _SNAPSHOT_CACHE_LOCK:
         _SNAPSHOT_CACHE.clear()
 
@@ -479,15 +478,25 @@ def _clean(text):
     return re.sub(r"\s+", " ", text).strip()
 
 
-def _field_value(soup, label):
-    """Find a <TH> whose text starts with `label` and return the next <TD> text."""
+def _field_map(soup):
+    """label -> TD element, built in ONE pass over the <TH>s.
+
+    The old _field_value re-scanned every <TH> for every field
+    (10 fields x full scan); parse time is small next to the network
+    either way (~28 ms synthetic), but one pass is free speed."""
+    fields = {}
     for th in soup.find_all("th"):
-        t = _clean(th.get_text())
-        if t.rstrip(":").lower() == label.lower():
+        label = _clean(th.get_text()).rstrip(":").lower()
+        if label and label not in fields:
             td = th.find_next_sibling("td")
             if td is not None:
-                return _clean(td.get_text(" ", strip=True))
-    return ""
+                fields[label] = td
+    return fields
+
+
+def _field_value(fields, label):
+    td = fields.get(label.lower())
+    return _clean(td.get_text(" ", strip=True)) if td is not None else ""
 
 
 def parse_snapshot(html, mc_number):
@@ -527,34 +536,32 @@ def parse_snapshot(html, mc_number):
         rec["inactive"] = True
         return rec
 
-    rec["legal_name"] = _field_value(soup, "Legal Name")
-    rec["dba_name"] = _field_value(soup, "DBA Name")
-    rec["entity_type"] = _field_value(soup, "Entity Type")
-    rec["usdot_status"] = _field_value(soup, "USDOT Status")
-    rec["usdot_number"] = _field_value(soup, "USDOT Number")
-    rec["authority_status"] = _field_value(soup, "Operating Authority Status")
-    # Authority value looks like "AUTHORIZED FOR: Motor Carrier of Property ..."
+    fields = _field_map(soup)
+    rec["legal_name"] = _field_value(fields, "Legal Name")
+    rec["dba_name"] = _field_value(fields, "DBA Name")
+    rec["entity_type"] = _field_value(fields, "Entity Type")
+    rec["usdot_status"] = _field_value(fields, "USDOT Status")
+    rec["usdot_number"] = _field_value(fields, "USDOT Number")
+    rec["authority_status"] = _field_value(fields, "Operating Authority Status")
+    # Authority value looks like "AUTHORIZED FOR: Motor Carrier of Property.."
     rec["authority_status"] = re.sub(
         r"\s*For Licensing and Insurance details click here\.?\s*$",
         "", rec["authority_status"])
-    mc_field = _field_value(soup, "MC/MX/FF Number(s)")
+    mc_field = _field_value(fields, "MC/MX/FF Number(s)")
     m = re.search(r"MC-(\d+)", mc_field)
     if m:
         rec["mc_number"] = m.group(1)
-    rec["phone"] = _field_value(soup, "Phone")
-    rec["power_units"] = _field_value(soup, "Power Units")
+    rec["phone"] = _field_value(fields, "Phone")
+    rec["power_units"] = _field_value(fields, "Power Units")
 
     # Physical address: the TD holds "44 JADWIN RD<br> KINGSTON, OH 45644"
-    # — split on the line break so street / city / state stay separate.
-    addr = _field_value(soup, "Physical Address")
+    #. Split on the line break so street / city / state stay separate.
+    addr = _field_value(fields, "Physical Address")
     addr_lines = []
-    for th in soup.find_all("th"):
-        if _clean(th.get_text()).rstrip(":").lower() == "physical address":
-            td = th.find_next_sibling("td")
-            if td is not None:
-                addr_lines = [l.strip() for l in
-                              td.get_text("\n", strip=True).split("\n") if l.strip()]
-            break
+    td = fields.get("physical address")
+    if td is not None:
+        addr_lines = [l.strip() for l in
+                      td.get_text("\n", strip=True).split("\n") if l.strip()]
     if len(addr_lines) >= 2:
         rec["address_line1"] = addr_lines[0]
         m = re.match(r"^(.*?),\s*([A-Z]{2})\s*\d{5}", addr_lines[1])
@@ -563,7 +570,7 @@ def parse_snapshot(html, mc_number):
             rec["state"] = m.group(2).strip()
     else:
         rec["address_line1"] = addr
-        m = re.search(r"([A-Za-z .'\-]+?),\s*([A-Z]{2})\s*\d{5}", addr)
+        m = re.search(r"([A-Za-z.'\-]+?),\s*([A-Z]{2})\s*\d{5}", addr)
         if m:
             rec["city"] = m.group(1).strip().split()[-1]
             rec["state"] = m.group(2).strip()
@@ -618,14 +625,14 @@ def parse_snapshot(html, mc_number):
 
 
 def _attempt_plan(direct_first):
-    """(attempts, extend) — attempts is a list of (kind, value) egresses;
+    """(attempts, extend). Attempts is a list of (kind, value) egresses;
     extend(attempts) lazily appends proxies + relays (single searches)."""
     attempts = []
     seen = set()
 
     def _add(kind, value, skip_cooling=None):
         # Scan/bulk skips cooling egresses; a single explicit search
-        # (direct_first) tries each egress once regardless — it fails
+        # (direct_first) tries each egress once regardless. It fails
         # fast, is rate-limited per user IP in app.py, and a success
         # resets that egress's cooldown early.
         if skip_cooling is None:
@@ -687,16 +694,16 @@ def _egress_request(kind, value, params):
 
 
 def fetch_snapshot(identifier, param="MC_MX", delay=DELAY,
-                   direct_first=False, use_cache=True):
+                   direct_first=False, use_cache=True, cache_ttl=None):
     """Fetch one SAFER snapshot. Returns (record_dict, error_or_None).
 
     record_dict has the parse_snapshot shape plus fetch_error, error,
     rate_limited / cooldown_rejected flags, and (after classify in
     check_mc/check_usdot) qualified, status, note.
 
-    use_cache=True (single / bulk searches): a successful, found
-    record is served from the 15-minute in-memory cache on repeat
-    lookups. use_cache=False (scans): always fetch live.
+    use_cache=True: a successful, found record is served from the
+    in-memory cache on repeat lookups (15 min single/bulk; scans pass
+    a shorter cache_ttl). use_cache=False: always fetch live.
 
     direct_first=True (single searches): direct first, proxies/relays
     only on failure. False (scans/bulk): proxies -> direct -> relays,
@@ -705,7 +712,7 @@ def fetch_snapshot(identifier, param="MC_MX", delay=DELAY,
     """
     cache_key = (param, str(identifier))
     if use_cache:
-        cached = _snapshot_cache_get(cache_key)
+        cached = _snapshot_cache_get(cache_key, ttl=cache_ttl)
         if cached is not None:
             return cached, None
     params = {
@@ -749,7 +756,7 @@ def fetch_snapshot(identifier, param="MC_MX", delay=DELAY,
                 attempts = attempts[:attempt] + [
                     a for a in attempts[attempt:] if a[0] != "proxy"]
         elif err is not None:
-            # Dead proxy / network error: rotate immediately — the next
+            # Dead proxy / network error: rotate immediately. The next
             # attempt is a different IP, waiting helps nothing.
             last_err = "Fetch error: %s" % err
         elif resp.status_code in (403, 429):
@@ -823,8 +830,8 @@ def classify(rec, selected_cargo=("general", "fresh", "reefer")):
     """Classify a parsed SAFER record.
 
     Returns (status, note, qualified_bool). Statuses:
-      Qualified | Not Found | Skip — Not authorized |
-      Skip — Record inactive | Skip — Cargo mismatch |
+      Qualified | Not Found | Skipped: Not authorized |
+      Skipped: Record inactive | Skipped: Cargo mismatch |
       Not a carrier | Error
     Rule (transparent, unlike the original's undisclosed extra check):
       authorised for-hire carrier whose cargo matches a selected type.
@@ -834,20 +841,20 @@ def classify(rec, selected_cargo=("general", "fresh", "reefer")):
     if not rec.get("found"):
         return "Not Found", "No SAFER record for this MC", False
     if rec.get("inactive"):
-        return "Skip — Record inactive", "SAFER record is inactive", False
+        return "Skipped: Record inactive", "SAFER record is inactive", False
     auth = (rec.get("authority_status") or "").upper()
     if not auth.startswith("AUTHORIZED FOR"):
-        return ("Skip — Not authorized",
+        return ("Skipped: Not authorized",
                 rec.get("authority_status") or "Not authorized", False)
     entity = (rec.get("entity_type") or "").upper()
     if "CARRIER" not in entity:
         return ("Not a carrier",
-                "Entity is %s, not a carrier" % (rec.get("entity_type") or "—"), False)
+                "Entity is %s, not a carrier" % (rec.get("entity_type") or "None"), False)
     cats = rec.get("cargo_categories") or []
     if not cats:
-        return "Skip — Cargo mismatch", "No freight cargo listed", False
+        return "Skipped: Cargo mismatch", "No freight cargo listed", False
     if not set(cats) & set(selected_cargo):
-        return ("Skip — Cargo mismatch",
+        return ("Skipped: Cargo mismatch",
                 "Cargo %s does not match selected types"
                 % ", ".join(cats), False)
     return "Qualified", "", True
@@ -857,7 +864,7 @@ def classify(rec, selected_cargo=("general", "fresh", "reefer")):
 # The SAFER snapshot does not publish an owner name, but the public MCMIS
 # Company Census File on data.transportation.gov does: fields
 # company_officer_1 / company_officer_2, looked up by USDOT number.
-# Used ONLY for the public carrier-search detail page — never during scans
+# Used ONLY for the public carrier-search detail page. Never during scans
 # (one extra request per check would slow scans and hit Socrata limits).
 # Socrata throttles anonymous requests (HTTP 429), so any failure just
 # means "no owner shown". Set ROAD_SOCRATA_APP_TOKEN (free, from
@@ -883,7 +890,7 @@ def fetch_company_officer(dot_number):
         # Hard deadline: a stalled Census connect/TLS handshake killed
         # the gunicorn worker the same way a stalled SAFER fetch did
         # (Render logs 2026-11-21, 10:26 UTC). Failure just means
-        # "no owner shown" — never a hang.
+        # "no owner shown". Never a hang.
         r, _err, _timed_out = _request_with_deadline(
             lambda: _http_get(CENSUS_URL, params={
                 "dot_number": dot,
@@ -908,12 +915,264 @@ def fetch_company_officer(dot_number):
     return name
 
 
+# --- FMCSA Company Census bulk pre-filter (scan speed) ---------------------
+# A scan range is mostly MCs that cannot qualify (inactive, authority
+# inactive, cargo mismatch, wrong fleet size). Checking each one on
+# SAFER is slow AND gets the egress IP rate-limited. The Company
+# Census File (Socrata az4n-8mr2, same dataset as the officer lookup)
+# answers 250 MCs in ONE query, so run_scan pre-filters each batch:
+#   * census proves a skip (status_code I/P, matching docket status I,
+#     cargo categories disjoint, fleet size outside the filter) ->
+#     record the Skip WITHOUT a SAFER call, note says census decided;
+#   * active candidate -> SAFER verifies, Qualified only after SAFER;
+#   * census has no row / a field is missing or unknown -> SAFER
+#     (shak = SAFER: a lead is never skipped on a guess);
+#   * census query fails / 429 -> whole batch goes the old SAFER way,
+#     and census backs off for a cooldown so it is not hammered.
+# Field meanings verified against the MCMIS Company Census Data
+# Dictionary Rev 8 (2026-01-23): STATUS_CODE A=Active I=Inactive
+# P=Pending; DOCKETn_STATUS_CODE A=Active I=Inactive; CRGO_* flags are
+# "X" when the cargo is carried. Census lags live SAFER by some days,
+# which is exactly why Qualified still requires SAFER and why the
+# switch ROAD_CENSUS_PREFILTER=0 restores the pure-SAFER scan.
+# Anonymous Socrata throttles hard (429); ROAD_SOCRATA_APP_TOKEN (free
+# app token from data.transportation.gov) raises the limit.
+CENSUS_CARGO_FIELDS = {
+    # census field: (SAFER cargo name, classify() category or None)
+    "crgo_genfreight": ("General Freight", "general"),
+    "crgo_household": ("Household Goods", "general"),
+    "crgo_metalsheet": ("Metal: sheets, coils, rolls", "general"),
+    "crgo_motoveh": ("Motor Vehicles", "general"),
+    "crgo_drivetow": ("Drive/Tow away", "general"),
+    "crgo_logpole": ("Logs, Poles, Beams, Lumber", "general"),
+    "crgo_bldgmat": ("Building Materials", "general"),
+    "crgo_mobilehome": ("Mobile Homes", "general"),
+    "crgo_machlrg": ("Machinery, Large Objects", "general"),
+    "crgo_produce": ("Fresh Produce", "fresh"),
+    "crgo_liqgas": ("Liquids/Gases", "general"),
+    "crgo_intermodal": ("Intermodal Cont.", "general"),
+    "crgo_passengers": ("Passengers", None),
+    "crgo_oilfield": ("Oilfield Equipment", "general"),
+    "crgo_livestock": ("Livestock", "general"),
+    "crgo_grainfeed": ("Grain, Feed, Hay", "general"),
+    "crgo_coalcoke": ("Coal/Coke", "general"),
+    "crgo_meat": ("Meat", "reefer"),
+    "crgo_garbage": ("Garbage/Refuse/Trash", "general"),
+    "crgo_usmail": ("U.S. Mail", "general"),
+    "crgo_chem": ("Chemicals", "general"),
+    "crgo_drybulk": ("Commodities Dry Bulk", "general"),
+    "crgo_coldfood": ("Refrigerated Food", "reefer"),
+    "crgo_beverages": ("Beverages", "general"),
+    "crgo_paperprod": ("Paper Products", "general"),
+    "crgo_utility": ("Utility", "general"),
+    "crgo_farmsupp": ("Agricultural/Farm Supplies", "general"),
+    "crgo_construct": ("Construction", "general"),
+    "crgo_waterwell": ("Water Well", "general"),
+    "crgo_cargoothr": ("Other", "general"),
+}
+# NOTE: SAFER "Dairy" (reefer) has no census flag, so a reefer-only
+# scan never cargo-skips from census. Dairy carriers would be lost.
+
+_CENSUS_COOLDOWN = {"until": 0.0}
+_CENSUS_COOLDOWN_LOCK = threading.Lock()
+
+
+def census_prefilter_enabled():
+    return os.environ.get("ROAD_CENSUS_PREFILTER", "1").strip() != "0"
+
+
+def census_batch_size():
+    try:
+        return max(10, min(500, int(
+            os.environ.get("ROAD_CENSUS_BATCH", "250"))))
+    except (TypeError, ValueError):
+        return 250
+
+
+def _census_cooling():
+    with _CENSUS_COOLDOWN_LOCK:
+        return _CENSUS_COOLDOWN["until"] > time.monotonic()
+
+
+def _census_trip_cooldown():
+    try:
+        secs = float(os.environ.get("ROAD_CENSUS_COOLDOWN", "600"))
+    except (TypeError, ValueError):
+        secs = 600.0
+    with _CENSUS_COOLDOWN_LOCK:
+        _CENSUS_COOLDOWN["until"] = time.monotonic() + max(0.0, secs)
+
+
+def clear_census_cooldown():
+    with _CENSUS_COOLDOWN_LOCK:
+        _CENSUS_COOLDOWN["until"] = 0.0
+
+
+def fetch_census_batch(mc_numbers):
+    """One Socrata query for a batch of MCs.
+
+    Returns {mc_str: census_row} (only MCs census knows), or None when
+    census is disabled / cooling / the query failed. The caller then
+    sends the whole batch down the normal SAFER path. An MC can sit in
+    any of the three docket slots; when several rows match, an active
+    docket wins over an inactive one (never skip on the worse row)."""
+    if not census_prefilter_enabled() or _census_cooling():
+        return None
+    mcs = [str(int(m)) for m in mc_numbers]
+    if not mcs:
+        return {}
+    in_list = ",".join("'%s'" % m for m in mcs)
+    where = " OR ".join(
+        "(docket%dprefix='MC' AND docket%d in (%s))" % (n, n, in_list)
+        for n in (1, 2, 3))
+    select = ",".join(
+        ["dot_number", "status_code", "legal_name", "dba_name", "phone",
+         "power_units", "phy_city", "phy_state", "phy_street", "carship",
+         "classdef"]
+        + ["docket%dprefix,docket%d,docket%d_status_code" % (n, n, n)
+           for n in (1, 2, 3)]
+        + list(CENSUS_CARGO_FIELDS))
+    headers = {"Accept": "application/json"}
+    token = os.environ.get("ROAD_SOCRATA_APP_TOKEN", "").strip()
+    if token:
+        headers["X-App-Token"] = token
+    try:
+        resp, _err, timed_out = _request_with_deadline(
+            lambda: _http_get(CENSUS_URL, params={
+                "$select": select, "$where": where,
+                "$limit": str(len(mcs) * 3),
+            }, headers=headers,
+              timeout=(CENSUS_CONNECT_TIMEOUT, 10)),
+            deadline=12)
+    except Exception:
+        resp, timed_out = None, False
+    if timed_out or resp is None or resp.status_code != 200:
+        # 429 (anonymous throttle) or any failure: back census off and
+        # let SAFER handle this batch. The scan must never break or
+        # stall because census is unhappy.
+        _log.warning("Census pre-filter query failed (%s); "
+                     "batch falls back to SAFER",
+                     "timeout" if timed_out else
+                     getattr(resp, "status_code", "network error"))
+        _census_trip_cooldown()
+        return None
+    try:
+        rows = resp.json()
+    except Exception:
+        _census_trip_cooldown()
+        return None
+    wanted = set(mcs)
+    out = {}
+    for row in rows if isinstance(rows, list) else []:
+        for n in (1, 2, 3):
+            if (row.get("docket%dprefix" % n) or "").upper() != "MC":
+                continue
+            mc = str(row.get("docket%d" % n) or "").strip().lstrip("0")
+            if mc not in wanted:
+                continue
+            row = dict(row)
+            row["_docket_status"] = (
+                row.get("docket%d_status_code" % n) or "").strip().upper()
+            existing = out.get(mc)
+            # Prefer the row whose docket is active (shak = SAFER).
+            if existing is None or (
+                    existing.get("_docket_status") != "A"
+                    and row["_docket_status"] == "A"):
+                out[mc] = row
+    return out
+
+
+def _census_cargo(row):
+    """(cargo_names, categories) from the crgo_* X flags."""
+    names, cats = [], set()
+    for field, (name, cat) in CENSUS_CARGO_FIELDS.items():
+        if str(row.get(field) or "").strip().upper() == "X":
+            names.append(name)
+            if cat:
+                cats.add(cat)
+    return names, sorted(cats)
+
+
+def census_skip_record(mc_number, row, selected_cargo, fleet=(None, None),
+                       commodity_keywords=None, commodity=None):
+    """A final Skip record when census PROVES the MC cannot qualify,
+    else None (candidate / doubt -> SAFER decides)."""
+    if not row:
+        return None
+    status_code = str(row.get("status_code") or "").strip().upper()
+    docket_status = str(row.get("_docket_status") or "").strip().upper()
+    cargo_names, cats = _census_cargo(row)
+    skip = None
+    if status_code == "I":
+        skip = ("Skipped: Record inactive",
+                "Census pre-filter: USDOT record inactive "
+                "(SAFER not called)")
+    elif status_code == "P":
+        skip = ("Skipped: Not authorized",
+                "Census pre-filter: authority pending "
+                "(SAFER not called)")
+    elif docket_status == "I":
+        skip = ("Skipped: Not authorized",
+                "Census pre-filter: MC authority inactive "
+                "(SAFER not called)")
+    elif cargo_names and cats and not set(cats) & set(selected_cargo) \
+            and "reefer" not in selected_cargo:
+        # Reefer-only scans never cargo-skip here: SAFER "Dairy" has
+        # no census flag, so census cannot prove a reefer mismatch.
+        skip = ("Skipped: Cargo mismatch",
+                "Census pre-filter: cargo %s does not match selected "
+                "types (SAFER not called)" % ", ".join(cargo_names))
+    elif cargo_names and not cats:
+        # Flags exist but none is freight (e.g. Passengers only).
+        skip = ("Skipped: Cargo mismatch",
+                "Census pre-filter: no freight cargo listed "
+                "(SAFER not called)")
+    elif commodity_keywords and cargo_names and not (
+            set(cargo_names) & set(commodity_keywords)):
+        skip = ("Skipped: Cargo mismatch",
+                "Census pre-filter: does not haul %s "
+                "(SAFER not called)" % (commodity or "selected commodity"))
+    if skip is None:
+        min_pu, max_pu = fleet
+        if min_pu is not None or max_pu is not None:
+            try:
+                pu = int(str(row.get("power_units") or "").strip())
+            except (TypeError, ValueError):
+                pu = None
+            if pu is not None and ((min_pu is not None and pu < min_pu)
+                                   or (max_pu is not None and pu > max_pu)):
+                skip = ("Skipped: Fleet size",
+                        "Census pre-filter: fleet size %d power units "
+                        "is outside the selected range (SAFER not called)"
+                        % pu)
+    if skip is None:
+        return None
+    status, note = skip
+    return {
+        "found": True, "inactive": status_code == "I",
+        "legal_name": row.get("legal_name") or "",
+        "dba_name": row.get("dba_name") or "",
+        "entity_type": "", "usdot_status": status_code,
+        "usdot_number": str(row.get("dot_number") or ""),
+        "authority_status": "", "mc_number": str(mc_number),
+        "address_line1": row.get("phy_street") or "",
+        "city": row.get("phy_city") or "",
+        "state": row.get("phy_state") or "",
+        "phone": row.get("phone") or "",
+        "power_units": str(row.get("power_units") or ""),
+        "cargo_carried": cargo_names, "cargo_categories": cats,
+        "raw_title": "", "fetch_error": False, "error": "",
+        "rate_limited": False, "cooldown_rejected": False,
+        "status": status, "note": note, "qualified": False,
+        "census_prefilter": True,
+    }
+
 # --- FMCSA SMS roadside inspections (detail page only) --------------------
 # The SAFER snapshot carries no inspection data. The public FMCSA SMS site
 # (ai.fmcsa.dot.gov) publishes each carrier's recent roadside inspections
-# as plain HTML pages — no API, no key. The artifact copy of this site
+# as plain HTML pages. No API, no key. The artifact copy of this site
 # fetches the same pages; Flask mirrors it for the public carrier-search
-# detail page ONLY — never during scans (one detail view would cost up to
+# detail page ONLY. Never during scans (one detail view would cost up to
 # 6 extra SMS requests). Any failure just means "no inspections box".
 # Verified live 2026-11-22 against USDOT 4218222 (HOUSER'S HAULING LLC):
 # the inspection-list page and an event detail page both returned 200 in
@@ -945,10 +1204,9 @@ SMS_MAX_VEHICLES = 4      # detail vehicles shown (artifact cap)
 SMS_MAX_TYPES = 4         # vehicle-type rows shown (artifact cap)
 # FMCSA SMS truncates vehicle makes to 10 characters in its vehicle
 # table ("FREIGHTLIN", "UNPUBLISHE"), so the detail page used to show
-# cut-off names. Expand the known truncations back to the full make —
-# each is the unambiguous 10-char prefix of one make, and the VIN's
+# cut-off names. Expand the known truncations back to the full make. # each is the unambiguous 10-char prefix of one make, and the VIN's
 # WMI agrees (e.g. 1FU… is a Freightliner). Anything not in this map
-# is shown exactly as SMS returns it, wrapped (see .insp-vehicle).
+# is shown exactly as SMS returns it, wrapped (see.insp-vehicle).
 _SMS_MAKE_FULL = {
     "FREIGHTLIN": "FREIGHTLINER",
     "UNPUBLISHE": "UNPUBLISHED",
@@ -1066,9 +1324,9 @@ def _sms_get(url, deadline):
 def fetch_inspections(dot_number):
     """Roadside inspections for a USDOT from FMCSA SMS (detail page only).
 
-    Returns {"total": n, "types": [(vehicle_type, count), ...] sorted by
-    count desc then name, "vehicles": [{type, make, year, ...}] deduped by
-    type|make|year} — or None when SMS cannot be reached or parsed (the
+    Returns {"total": n, "types": [(vehicle_type, count),..] sorted by
+    count desc then name, "vehicles": [{type, make, year,..}] deduped by
+    type|make|year}. Or None when SMS cannot be reached or parsed (the
     detail page then simply shows no inspections box).
     """
     dot = "".join(ch for ch in str(dot_number or "") if ch.isdigit())
@@ -1144,12 +1402,13 @@ def _fetch_inspections_live(dot):
 
 
 def check_mc(mc_number, selected_cargo=("general", "fresh", "reefer"), delay=DELAY,
-             direct_first=False, use_cache=True):
+             direct_first=False, use_cache=True, cache_ttl=None):
     """Fetch + classify one MC. Returns the record dict with status/note/qualified.
     direct_first=True: direct connection first (single searches).
-    use_cache=False: always fetch live (scans — never cached)."""
+    use_cache=False: always fetch live; scans pass a short cache_ttl."""
     rec, _err = fetch_snapshot(mc_number, param="MC_MX", delay=delay,
-                               direct_first=direct_first, use_cache=use_cache)
+                               direct_first=direct_first, use_cache=use_cache,
+                               cache_ttl=cache_ttl)
     status, note, qualified = classify(rec, selected_cargo)
     rec["status"] = status
     rec["note"] = note
@@ -1158,12 +1417,13 @@ def check_mc(mc_number, selected_cargo=("general", "fresh", "reefer"), delay=DEL
 
 
 def check_usdot(usdot, selected_cargo=("general", "fresh", "reefer"), delay=DELAY,
-                direct_first=False, use_cache=True):
+                direct_first=False, use_cache=True, cache_ttl=None):
     """Fetch + classify one USDOT (Motus-style input).
     direct_first=True: direct connection first (single searches).
-    use_cache=False: always fetch live (scans — never cached)."""
+    use_cache=False: always fetch live; scans pass a short cache_ttl."""
     rec, _err = fetch_snapshot(usdot, param="USDOT", delay=delay,
-                               direct_first=direct_first, use_cache=use_cache)
+                               direct_first=direct_first, use_cache=use_cache,
+                               cache_ttl=cache_ttl)
     status, note, qualified = classify(rec, selected_cargo)
     rec["status"] = status
     rec["note"] = note
@@ -1175,7 +1435,7 @@ def parse_name_matches(html, limit=50):
     """Parse a SAFER 'Select Company' page into match dicts.
 
     Each match row links to the carrier snapshot by USDOT:
-    query.asp?...&query_param=USDOT&query_string=<usdot>.
+    query.asp?..&query_param=USDOT&query_string=<usdot>.
     Returns [{"name", "location", "usdot"}] in SAFER's order,
     de-duplicated by USDOT (the same carrier can appear twice,
     once under its legal name and once under a DBA).
@@ -1211,9 +1471,9 @@ def search_by_name(name, limit=50, direct_first=False):
     """Search SAFER by company name (keyword search).
 
     SAFER redirects NAME searches to keywordx.asp, which lists
-    'Possible Keyword Matches' — name + location per carrier, each
+    'Possible Keyword Matches'. Name + location per carrier, each
     linking to its snapshot by USDOT. (LEGAL_NAME is NOT a valid
-    query_param — SAFER treats it as an MC/MX number search and
+    query_param. SAFER treats it as an MC/MX number search and
     returns 'RECORD NOT FOUND'.)
 
     Returns (matches, error_or_None). Same egress order / cooldown

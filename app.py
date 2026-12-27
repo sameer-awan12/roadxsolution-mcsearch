@@ -1,4 +1,4 @@
-"""RoadxSolution-mcsearch — standalone Flask app.
+"""RoadxSolution-mcsearch. Standalone Flask app.
 
 A dispatcher MC-verification workspace: scan FMCSA MC ranges live against
 SAFER, keep qualified carriers, Motus USDOT checks, notes, pickup lines,
@@ -31,7 +31,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import generate_password_hash, check_password_hash
 
 # pyotp is in requirements.txt. Guard the import so a stale environment
-# without it still boots — the 2FA routes refuse with a clear message
+# without it still boots. The 2FA routes refuse with a clear message
 # instead of crashing the whole app.
 try:
     import pyotp
@@ -40,7 +40,7 @@ except ImportError:  # pragma: no cover - missing dependency
 
 # cryptography is in requirements.txt for TOTP-secret encryption at rest
 # (see _totp_fernet). Guard the import like pyotp so a stale environment
-# without it still boots — secrets then fall back to plaintext storage
+# without it still boots. Secrets then fall back to plaintext storage
 # with a loud startup warning instead of crashing the whole app.
 try:
     from cryptography.fernet import Fernet
@@ -50,7 +50,9 @@ except ImportError:  # pragma: no cover - missing dependency
 import db as store
 from safer import (check_mc, check_usdot, search_by_name,
                    fetch_company_officer, fetch_inspections,
-                   cooldown_remaining)
+                   cooldown_remaining, census_prefilter_enabled,
+                   census_batch_size, fetch_census_batch,
+                   census_skip_record)
 from commodity import (COMMODITIES, EQUIPMENT_COMMODITIES, commodity_names,
                         equipment_label, expected_trucks,
                         carrier_matches_commodity,
@@ -59,7 +61,7 @@ from pickup_lines import (PICKUP_LINES, CATEGORIES, CATEGORY_GROUPS,
                           lines_for)
 
 app = Flask(__name__)
-# H4: no hardcoded fallback key. Audit fix 3 — if SECRET_KEY is unset,
+# H4: no hardcoded fallback key. Audit fix 3. If SECRET_KEY is unset,
 # refuse to start in production: with 2 gunicorn workers a random key
 # per process would sign sessions differently, and ~half of all
 # CSRF-protected POSTs would 403 nondeterministically. Production is
@@ -72,11 +74,11 @@ if not _secret:
     if _is_production:
         raise SystemExit(
             "Refusing to start: SECRET_KEY is not set. Set it in production"
-            " (Render generates one via render.yaml) — without it, each"
+            " (Render generates one via render.yaml). Without it, each"
             " worker signs sessions with a different key and logins and"
             " form submissions fail at random.")
     _secret = secrets.token_hex(32)
-    print("WARNING: SECRET_KEY is not set — generated a random key for this"
+    print("WARNING: SECRET_KEY is not set. Generated a random key for this"
           " process only. Set SECRET_KEY in production.", flush=True)
 app.secret_key = _secret
 app.config["SESSION_COOKIE_HTTPONLY"] = True
@@ -91,7 +93,7 @@ app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=30)
 # accepts is a small form/JSON body (notes, settings, scan params);
 # nothing legitimate needs more, and a smaller cap bounds abuse.
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
-# M8: client IP behind Render's edge — read this before touching it.
+# M8: client IP behind Render's edge. Read this before touching it.
 #
 # The request path on Render is: client -> Cloudflare -> Render proxy
 # -> this app. Every proxy APPENDS to X-Forwarded-For without stripping
@@ -103,26 +105,26 @@ app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
 #
 # 1. ProxyFix(x_for=1) does NOT give the real client IP. Werkzeug takes
 #    the LAST X-Forwarded-For entry, which is a Render internal IP (or a
-#    Cloudflare edge IP) — an address shared by many users, not the
+#    Cloudflare edge IP). An address shared by many users, not the
 #    client. With x_for=1, the login/search/bulk rate limits (keyed on
 #    request.remote_addr) were effectively shared buckets: one abusive
 #    user could 429 everyone behind the same edge IP, and every
 #    login_events.ip was a proxy IP. Counting more hops (x_for=2 or 3)
 #    was NOT used as the fix: the hop count is not stable (independent
 #    live observations show both two- and three-entry chains), and
-#    over-counting is worse than under-counting — if the chain were ever
+#    over-counting is worse than under-counting. If the chain were ever
 #    shorter than x_for, values[-x_for] would land on an
 #    attacker-controlled entry and any visitor could spoof any IP and
 #    bypass the per-IP rate limits entirely.
 # 2. The client IP therefore comes from CF-Connecting-IP (fallback
 #    True-Client-IP), set by Cloudflare to the real client IP. A forged
-#    CF-Connecting-IP never reaches us — Cloudflare rejects it with 403
-#    — and a forged True-Client-IP is overwritten with the real client
+#    CF-Connecting-IP never reaches us. Cloudflare rejects it with 403
+#  . And a forged True-Client-IP is overwritten with the real client
 #    IP. _CloudflareClientIpMiddleware below applies this ONLY when the
 #    RENDER env var is set (Render sets it for every web service):
 #    without Render in front there is no Cloudflare, a client COULD
 #    forge these headers, and the socket peer is the only trustworthy
-#    value — so locally, or if the app were ever run directly exposed,
+#    value. So locally, or if the app were ever run directly exposed,
 #    the headers are ignored entirely and remote_addr stays the socket
 #    peer. If the app is ever moved off Render, this middleware must be
 #    revisited for whatever sits in front of it then.
@@ -132,12 +134,12 @@ app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
 # protocol, https) and as the remote_addr fallback when the Cloudflare
 # headers are absent. ORDER MATTERS: the Cloudflare middleware must be
 # applied FIRST in code (innermost), so it runs AFTER ProxyFix and its
-# CF-Connecting-IP value is the one Flask finally sees — wrapped the
+# CF-Connecting-IP value is the one Flask finally sees. Wrapped the
 # other way round, ProxyFix would overwrite REMOTE_ADDR with the last
 # X-Forwarded-For entry (a Render internal IP) and the middleware
 # would silently do nothing on real traffic (caught by the regression
 # test in test_totp_encryption.py).
-# request.is_secure (no _external URLs are generated — password reset is
+# request.is_secure (no _external URLs are generated. Password reset is
 # code-based, not link-based), so a wrong scheme would be cosmetic.
 class _CloudflareClientIpMiddleware:
     """On Render, set REMOTE_ADDR from CF-Connecting-IP (fallback
@@ -179,31 +181,31 @@ def now_time():
 # ---------------------------------------------------------------- demo trials
 # A new signup gets a 7-day full trial (plan 'Demo'). Only the admin can
 # give Lifetime access. Since the owner-set access durations (Zack
-# 2026-11-21), WHEN access ends lives in users.access_expires_at — one
+# 2026-11-21), WHEN access ends lives in users.access_expires_at. One
 # field for every time-limited plan (Demo 7 days, 1 month, 6 months,
 # 1 year, custom N months); NULL = Lifetime, never expires. The timer
 # starts the moment the owner picks the duration. Timestamps are naive
 # local time, same as now_str().
 DEMO_TRIAL_DAYS = 7
-DEMO_EXPIRED_MESSAGE = ("Your 7-day demo has ended. $5/month to continue — "
-                        "contact the owner (WhatsApp +92 339 4126983, email "
+DEMO_EXPIRED_MESSAGE = ("Your 7-day demo has ended. $5/month to continue. "
+                        "Contact the owner (WhatsApp +92 339 4126983, email "
                         "zackalbert.dispatch@gmail.com).")
 DEMO_CLOSED_MESSAGE = ("Your 7-day demo has ended and your account has been "
-                       "closed. Contact the owner for $5/month access — "
+                       "closed. Contact the owner for $5/month access. "
                        "WhatsApp +92 339 4126983, email "
                        "zackalbert.dispatch@gmail.com.")
-DEMO_BLOCKED_MESSAGE = ("Your demo has ended. $5/month to continue — "
-                        "contact the owner (WhatsApp +92 339 4126983, email "
+DEMO_BLOCKED_MESSAGE = ("Your demo has ended. $5/month to continue. "
+                        "Contact the owner (WhatsApp +92 339 4126983, email "
                         "zackalbert.dispatch@gmail.com).")
 # Same $5/month billing + owner contact, for a time-limited plan that is
 # not the Demo trial (1 month / 6 months / 1 year / custom): the wording
 # says "your access" instead of "your 7-day demo", because the demo
 # wording would be wrong for those users.
-ACCESS_EXPIRED_MESSAGE = ("Your access has ended. $5/month to continue — "
-                          "contact the owner (WhatsApp +92 339 4126983, "
+ACCESS_EXPIRED_MESSAGE = ("Your access has ended. $5/month to continue. "
+                          "Contact the owner (WhatsApp +92 339 4126983, "
                           "email zackalbert.dispatch@gmail.com).")
 ACCESS_CLOSED_MESSAGE = ("Your access has ended and your account has been "
-                         "closed. Contact the owner for $5/month access — "
+                         "closed. Contact the owner for $5/month access. "
                          "WhatsApp +92 339 4126983, email "
                          "zackalbert.dispatch@gmail.com.")
 # Owner-set access durations (Admin page popup): choice -> days from the
@@ -215,7 +217,7 @@ ACCESS_PLAN_LABELS = {"demo": "Demo", "1month": "1 month",
                       "6months": "6 months", "1year": "1 year",
                       "lifetime": "Lifetime", "custom": "Custom"}
 # Owner block (Zack 2026-11-21): the admin can end any user's access.
-# Separate from the closed-Demo blocklist above — different message,
+# Separate from the closed-Demo blocklist above. Different message,
 # different list, and a blocked user keeps their data and plan.
 BLOCKED_MESSAGE = ("Your access has been blocked by the owner. Contact "
                    "the owner (WhatsApp +92 339 4126983, email "
@@ -223,11 +225,11 @@ BLOCKED_MESSAGE = ("Your access has been blocked by the owner. Contact "
 DEMO_SCAN_LIMIT = 10000
 DEMO_SCAN_LIMIT_MESSAGE = ("Demo allows at most 10,000 MC numbers per scan;"
                            " ask the owner for Lifetime for larger scans.")
-# H2 (2026-12-10): Demo daily scan quotas — a Demo account can burn at
+# H2 (2026-12-10): Demo daily scan quotas. A Demo account can burn at
 # most 10,000 MCs and 500 Motus USDOTs per calendar day in total, across
 # all its scans/runs. Lifetime/admin have no daily quota. The counts come
 # from the scans/motus_runs rows started today (sum of `total`), so a
-# resume costs nothing extra — its MCs were counted when it started.
+# resume costs nothing extra. Its MCs were counted when it started.
 DEMO_DAILY_SCAN_MC = 10000
 DEMO_DAILY_SCAN_MC_MESSAGE = ("Demo allows at most 10,000 MC numbers per day;"
                               " ask the owner for Lifetime for larger scans.")
@@ -235,12 +237,11 @@ DEMO_DAILY_MOTUS = 500
 DEMO_DAILY_MOTUS_MESSAGE = ("Demo allows at most 500 USDOTs per day in Motus;"
                             " ask the owner for Lifetime for larger runs.")
 # H2 (2026-12-10): admin-issued invite code for public signup. Active
-# only when ROAD_SIGNUP_INVITE_CODE is set in the Render dashboard —
-# the admin creates the code and shares it with the person (same
+# only when ROAD_SIGNUP_INVITE_CODE is set in the Render dashboard. # the admin creates the code and shares it with the person (same
 # out-of-band pattern as the admin-generated demo password). When unset,
 # signup stays open but the Demo daily quotas above still bound abuse.
 # CAPTCHA was NOT added: it needs a third-party site/secret key pair
-# (reCAPTCHA/hCaptcha) that only Zack can create — blocked pending that
+# (reCAPTCHA/hCaptcha) that only Zack can create. Blocked pending that
 # key. The invite code + quotas are the implemented gate instead.
 
 
@@ -254,7 +255,7 @@ def _demo_scan_too_big(user, start_mc, end_mc):
     """True when a Demo user tries to scan more than DEMO_SCAN_LIMIT MCs.
 
     Owner (admin) and Lifetime accounts have no limit. Enforced at the
-    scan start API endpoints — the only ways run_scan is launched.
+    scan start API endpoints. The only ways run_scan is launched.
     """
     if user["is_admin"] or user["plan"] != "Demo":
         return False
@@ -362,7 +363,7 @@ def _totp_pending_get(user_id):
 
 
 def _totp_pending_mark_shown(user_id):
-    """Mark the pending secret as shown once — later Admin page loads
+    """Mark the pending secret as shown once. Later Admin page loads
     mask it instead of displaying it again."""
     conn = store.connect()
     try:
@@ -386,7 +387,7 @@ def _totp_pending_clear(user_id):
 def _access_expiry(user):
     """The datetime a user's access ends, or None (never expires).
 
-    Reads users.access_expires_at — the single source of truth. One
+    Reads users.access_expires_at. The single source of truth. One
     safety net for rows written before that column existed: a Demo
     user with no expiry falls back to created_at + 7 days, which is
     exactly what the init_db backfill writes, so the fallback can
@@ -411,7 +412,7 @@ def _access_expiry(user):
 
 
 def _format_access_end(dt):
-    """'21 Dec 2026' — the human date shown for an access end."""
+    """'21 Dec 2026'. The human date shown for an access end."""
     return dt.strftime("%d %b %Y") if dt else None
 
 
@@ -425,7 +426,7 @@ def _demo_status(user):
     """(expired, days_left) for a time-limited account.
 
     Lifetime users and the admin never expire: (False, None). The
-    expiry comes from access_expires_at for every plan — Demo (7
+    expiry comes from access_expires_at for every plan. Demo (7
     days), 1 month, 6 months, 1 year, custom. days_left is the whole
     days remaining, rounded up, so the last day still reads as 1 day
     left. Kept the old name because every call site (login, scan
@@ -460,8 +461,7 @@ def _expiry_message(user):
 
 
 def _expiry_closed_message(user):
-    """The 'account has been closed' message for this user's plan —
-    Demo wording for Demo users, generic access wording otherwise."""
+    """The 'account has been closed' message for this user's plan.     Demo wording for Demo users, generic access wording otherwise."""
     try:
         if user["plan"] == "Demo":
             return DEMO_CLOSED_MESSAGE
@@ -510,11 +510,11 @@ def _delete_user_data(conn, uid):
 def _close_expired_demo(user):
     """Auto-close an account whose access has ended: blocklist the
     email (so it can never sign up again), delete its data and clear
-    the session. Covers every time-limited plan — Demo, 1 month,
-    6 months, 1 year, custom — because _demo_status reads
+    the session. Covers every time-limited plan. Demo, 1 month,
+    6 months, 1 year, custom. Because _demo_status reads
     access_expires_at for all of them. Admin and Lifetime users are
     never closed. Returns True when an account was closed.
-    Self-service delete does NOT blocklist — it calls
+    Self-service delete does NOT blocklist. It calls
     _delete_user_data directly, never this function."""
     expired, _ = _demo_status(user)
     if not expired:
@@ -538,7 +538,7 @@ def _close_expired_demo(user):
 MIN_PASSWORD_LEN = 8
 # Password strength (already enforced everywhere a password is set):
 # signup, /reset, Settings change-password, admin set-password and
-# admin create-user all require MIN_PASSWORD_LEN–128 characters.
+# admin create-user all require MIN_PASSWORD_LEN to 128 characters.
 # The admin's own password comes from the ROAD_ADMIN_PASSWORD env var
 # and is never checked or changed here.
 
@@ -549,7 +549,7 @@ def _random_demo_password():
     """Cryptographically random demo password (letters + digits).
 
     Used when the admin creates a demo account without typing a
-    password — every demo account then gets its own password instead
+    password. Every demo account then gets its own password instead
     of sharing one known one. Only the hash is stored; the plaintext
     is shown to the admin once, right after creation."""
     alphabet = string.ascii_letters + string.digits
@@ -586,7 +586,7 @@ def _totp_verify(secret, code):
 # users.totp_secret used to hold the admin's TOTP secret as plaintext
 # base32. It is now encrypted with Fernet (AES-128-CBC + HMAC-SHA256,
 # from the `cryptography` package) under a key from the ROAD_TOTP_KEY
-# environment variable — a base64 32-byte Fernet key. Generate one with
+# environment variable. A base64 32-byte Fernet key. Generate one with
 # `python -c "from cryptography.fernet import Fernet; print(
 # Fernet.generate_key().decode())"` and set it in the Render dashboard
 # (it is NOT in render.yaml: the key must never be committed). Encrypted
@@ -639,7 +639,7 @@ def _totp_encryption_on():
 def _totp_store_secret(plaintext):
     """Encode a plaintext base32 secret for storage: "enc1:" + Fernet
     ciphertext when encryption is configured, else the plaintext itself
-    (legacy fallback — see the startup warning below)."""
+    (legacy fallback. See the startup warning below)."""
     f = _totp_fernet()
     if f is None:
         return plaintext
@@ -651,7 +651,7 @@ def _totp_resolve_secret(stored):
     value, or None when it cannot be recovered. Encrypted values are
     decrypted; legacy plaintext values are returned as-is; undecryptable
     values (wrong key, tampered ciphertext) fail closed (None) instead
-    of crashing — the login is refused rather than the app erroring."""
+    of crashing. The login is refused rather than the app erroring."""
     if not stored:
         return None
     if stored.startswith(_TOTP_ENC_PREFIX):
@@ -672,7 +672,7 @@ def _totp_is_encrypted(stored):
 def _totp_verify_stored(stored, code, conn=None, user_id=None):
     """Verify a 6-digit code against a stored totp_secret value
     (encrypted or legacy plaintext). On a successful verification of a
-    legacy plaintext secret — and only then — the secret is
+    legacy plaintext secret. And only then. The secret is
     transparently re-encrypted in place (needs the open conn + user_id,
     as in login_totp), so existing 2FA logins keep working and upgrade
     themselves on first use after encryption is switched on. A failed
@@ -710,36 +710,36 @@ if _totp_status != "ok":
 # passwords), expires after 10 minutes, is single-use, and only the
 # newest live code per user works. Sending needs SMTP configured via
 # environment (SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, SMTP_FROM);
-# with no SMTP config the request fails with a clear message — the
+# with no SMTP config the request fails with a clear message. The
 # code is never shown on screen and never logged.
 OTP_EXPIRY_MINUTES = 10
 OTP_MAX_REQUESTS = 5          # OTP requests per email per 15 minutes
 OTP_REQUEST_WINDOW = 900
 OTP_MAX_ATTEMPTS = 5          # wrong-code guesses before the live code is cancelled
 OTP_VERIFY_WINDOW = 900       # lockout window for OTP-code guesses
-OTP_NOT_CONFIGURED_MESSAGE = ("Email login is not set up yet — ask the site "
+OTP_NOT_CONFIGURED_MESSAGE = ("Email login is not set up yet. Ask the site "
                               "owner to configure email sending, or sign in "
                               "with your password.")
 # Zack 2026-11-21 22:41: the 6-digit codes (signup verification AND
-# login OTP) are sent FROM zackalbert.dispatch@gmail.com — never any
+# login OTP) are sent FROM zackalbert.dispatch@gmail.com. Never any
 # other address. The sender is fixed here, not an env override: the
 # SMTP credentials for this Gmail arrive at deploy time, and Gmail
 # only delivers mail whose From matches the authenticated account.
-# SMTP_FROM is intentionally NOT read — a stray env value must never
+# SMTP_FROM is intentionally NOT read. A stray env value must never
 # change where the codes come from.
 CODE_SENDER_EMAIL = "zackalbert.dispatch@gmail.com"
 SIGNUP_VERIFY_NOT_CONFIGURED_MESSAGE = ("Email verification is not set up "
-    "yet — ask the site owner to configure email sending, or try again "
+    "yet. Ask the site owner to configure email sending, or try again "
     "later.")
 
 
 # --- email-code auth kill-switch -------------------------------------------
 # ROAD_EMAIL_AUTH_ENABLED (default "1"): when "0", the email-code
-# features are OFF — OTP login is refused and signup creates the
+# features are OFF. OTP login is refused and signup creates the
 # account immediately without a verification code (the behaviour
 # signup had before email verification existed). Forgot-password
 # uses admin-relayed codes (no SMTP) and is untouched. Read per call
-# (like _smtp_config, and the same os.environ.get("ROAD_...", default)
+# (like _smtp_config, and the same os.environ.get("ROAD_..", default)
 # pattern as the other flags) so a Render env change takes effect on
 # the next deploy and tests can flip it with os.environ. Any value
 # other than "0" means ON.
@@ -752,14 +752,14 @@ def _email_auth_enabled():
 
 
 EMAIL_AUTH_OFF_MESSAGE = (
-    "Email login is turned off for now — sign in with your password.")
+    "Email login is turned off for now. Sign in with your password.")
 SIGNUP_VERIFY_OFF_MESSAGE = (
-    "Email verification is turned off for now — please sign up again.")
+    "Email verification is turned off for now. Please sign up again.")
 
 
 def _smtp_config():
     """SMTP settings from the environment, or None when not configured.
-    The sender is always CODE_SENDER_EMAIL (see above) — SMTP_FROM is
+    The sender is always CODE_SENDER_EMAIL (see above). SMTP_FROM is
     not read, so a deploy-time env value can never change it."""
     host = (os.environ.get("SMTP_HOST") or "").strip()
     port = os.environ.get("SMTP_PORT") or "587"
@@ -795,9 +795,9 @@ def _send_login_otp_email(to_email, code):
     try:
         with smtplib.SMTP(cfg["host"], cfg["port"], timeout=15) as smtp:
             smtp.ehlo()
-            # M3 (2026-12-10): a STARTTLS failure is fatal — never
+            # M3 (2026-12-10): a STARTTLS failure is fatal. Never
             # send a login/signup code in plaintext. A failure raises
-            # into the outer except, which returns "Could not send ...".
+            # into the outer except, which returns "Could not send..".
             smtp.starttls()
             smtp.ehlo()
             smtp.login(cfg["user"], cfg["password"])
@@ -828,9 +828,9 @@ def _send_signup_verify_email(to_email, code):
     try:
         with smtplib.SMTP(cfg["host"], cfg["port"], timeout=15) as smtp:
             smtp.ehlo()
-            # M3 (2026-12-10): a STARTTLS failure is fatal — never
+            # M3 (2026-12-10): a STARTTLS failure is fatal. Never
             # send a login/signup code in plaintext. A failure raises
-            # into the outer except, which returns "Could not send ...".
+            # into the outer except, which returns "Could not send..".
             smtp.starttls()
             smtp.ehlo()
             smtp.login(cfg["user"], cfg["password"])
@@ -871,7 +871,7 @@ def _otp_fails_clear(email):
 
 # --- rate limiting (H1/H2): counters live in SQLite (rate_limit_events /
 # reset_failures tables, db.py) so the 2 gunicorn workers share ONE
-# count. Audit fix 9 — the old in-memory dicts gave an attacker 2x the
+# count. Audit fix 9. The old in-memory dicts gave an attacker 2x the
 # allowance and let ~10 reset-code guesses through across workers.
 _RATE_MAX_WINDOW = 3600  # longest window in use (login-h); prune older rows
 
@@ -879,7 +879,7 @@ _RATE_MAX_WINDOW = 3600  # longest window in use (login-h); prune older rows
 def _rate_limited(key, limit, window):
     """True when `key` has already used `limit` calls in the last
     `window` seconds; otherwise records this call and returns False.
-    `key` is a tuple (namespace, identifier) — stored as one string."""
+    `key` is a tuple (namespace, identifier). Stored as one string."""
     now = time.time()
     k = ":".join(str(p) for p in key)
     conn = store.connect()
@@ -957,7 +957,7 @@ def _csrf_valid():
 def _inject_csrf():
     # Saved theme for the pre-paint script in base.html: the Settings
     # Theme is the source of truth ('light'/'dark'/'system', '' when
-    # logged out — then the browser's own stored toggle wins).
+    # logged out. Then the browser's own stored toggle wins).
     saved_theme = ""
     try:
         user = current_user()
@@ -978,7 +978,7 @@ def _csrf_check():
     if request.method == "POST" and not _csrf_valid():
         if request.path.startswith("/api/"):
             return jsonify({"ok": False,
-                            "error": "Session expired — reload the page and try again."}), 403
+                            "error": "Session expired. Reload the page and try again."}), 403
         abort(403)
 
 
@@ -987,7 +987,7 @@ def _close_expired_demo_accounts():
     """Auto-close: as soon as a Demo trial ends, the account is deleted.
     Runs on every authenticated request, so a trial ending mid-session
     closes the account on the next request. Admin and Lifetime users
-    are never touched. Auth pages are excluded — the login route closes
+    are never touched. Auth pages are excluded. The login route closes
     an expired account itself, but only after the password checks out
     (a wrong-password attempt must not delete anything)."""
     if request.endpoint in ("login", "login_totp", "login_otp",
@@ -1016,8 +1016,7 @@ def _refuse_blocked_users():
     """Owner block: a blocked user's sessions die the moment the admin
     blocks them (session_version bump, same mechanism as a password
     change), but refuse here too so any still-valid session is killed
-    on its next request. Blocked users keep their data and plan —
-    only access is disabled — and unblock restores it."""
+    on its next request. Blocked users keep their data and plan.     only access is disabled. And unblock restores it."""
     if request.endpoint in ("login", "login_totp", "login_otp",
                             "login_otp_request", "login_otp_verify",
                             "signup_verify", "signup_verify_resend",
@@ -1051,12 +1050,17 @@ def _security_headers(resp):
         "style-src 'self'; img-src 'self' data:; "
         "font-src 'self'; frame-ancestors 'none'; base-uri 'self'; "
         "form-action 'self'")
-    # Static assets: a short max-age (filenames are not hashed, so a
-    # long cache would serve stale CSS/logo after a deploy).
+    # Static assets: versioned CSS/JS (?v=.. in templates. Bump the
+    # version when they change) cache forever; unversioned files
+    # (logo) keep a short max-age so a deploy is not served stale.
     if request.path.startswith("/static/"):
-        resp.headers["Cache-Control"] = "public, max-age=3600"
+        if request.args.get("v"):
+            resp.headers["Cache-Control"] = \
+                "public, max-age=31536000, immutable"
+        else:
+            resp.headers["Cache-Control"] = "public, max-age=3600"
     else:
-        # L5 (2026-12-10): dynamic pages carry per-user data — never let
+        # L5 (2026-12-10): dynamic pages carry per-user data. Never let
         # a shared cache store them, and never let a browser reuse them.
         resp.headers["Cache-Control"] = "private, no-store"
     return resp
@@ -1097,11 +1101,11 @@ def _handle_415(err):
 def _handle_403(err):
     if request.path.startswith("/api/"):
         return jsonify({"ok": False,
-                        "error": "Session expired — reload the page and try again."}), 403
+                        "error": "Session expired. Reload the page and try again."}), 403
     # Delete-account double-submit: the first submit already deleted the
     # account and cleared the session (which also wipes the CSRF token),
     # so a retry of the same form no longer matches any token and lands
-    # here. The account is gone, not "unchanged" — send the user to the
+    # here. The account is gone, not "unchanged". Send the user to the
     # login page with the honest outcome instead of the scary
     # "Session expired / nothing was changed" page. CSRF still blocked
     # the request; only the landing page changes, and only for a browser
@@ -1161,7 +1165,7 @@ def _seed_admin():
     """Create (or promote) the admin account from ROAD_ADMIN_EMAIL /
     ROAD_ADMIN_PASSWORD when the database has no admin yet. Never
     overwrites an existing admin's password. Safe to run in every
-    worker — the second one just finds the admin already there."""
+    worker. The second one just finds the admin already there."""
     email = os.environ.get("ROAD_ADMIN_EMAIL", "").strip().lower()
     password = os.environ.get("ROAD_ADMIN_PASSWORD", "")
     if not email or not password:
@@ -1205,7 +1209,7 @@ _seed_admin()
 
 
 def _bump_session_version(user_id):
-    """Invalidate every existing session for a user (M2) — called on any
+    """Invalidate every existing session for a user (M2). Called on any
     password change, reset, or admin-set password."""
     conn = store.connect()
     try:
@@ -1234,7 +1238,7 @@ def _login_user(user, remember):
     then store the user id and the session version (M2).
 
     Audit fix 1: the CSRF token survives the clear. A login/signup form
-    rendered before this login keeps working — without this, its token
+    rendered before this login keeps working. Without this, its token
     died with the old session and the submit 403'd."""
     csrf = session.get("_csrf")
     session.clear()
@@ -1249,7 +1253,7 @@ def _user_row_by_id(uid):
     """User row by id WITHOUT the session-version check in
     current_user(). Needed by the blocked-user guard: blocking bumps
     session_version, so current_user() returns None for a blocked
-    user's live session before the blocked check can run — the user
+    user's live session before the blocked check can run. The user
     would land on a plain login page with no explanation."""
     if not uid:
         return None
@@ -1272,7 +1276,7 @@ def current_user():
     if not row:
         return None
     # M2: a session whose version no longer matches was killed by a
-    # password change — the user must log in again.
+    # password change. The user must log in again.
     if session.get("sv") != row["session_version"]:
         return None
     return row
@@ -1285,9 +1289,9 @@ def login_required(fn):
     def wrapper(*args, **kwargs):
         if not current_user():
             # Tell the user why they landed on the login page instead of
-            # silently bouncing them — footer Quick Links are labelled
+            # silently bouncing them. Footer Quick Links are labelled
             # "login required", and this flash is the matching notice.
-            flash("Please log in to open that page — it needs an account.")
+            flash("Please log in first. That page needs an account.")
             return redirect(url_for("login"))
         return fn(*args, **kwargs)
 
@@ -1314,7 +1318,7 @@ def get_settings(user_id):
     try:
         row = conn.execute("SELECT * FROM settings WHERE user_id=?", (user_id,)).fetchone()
         if row is None:
-            # Audit fix 6: INSERT OR IGNORE — two simultaneous first
+            # Audit fix 6: INSERT OR IGNORE. Two simultaneous first
             # requests for a new user used to race and the second 500'd
             # on the PRIMARY KEY. Re-select afterwards either way.
             conn.execute("INSERT OR IGNORE INTO settings (user_id) VALUES (?)", (user_id,))
@@ -1368,37 +1372,49 @@ def _log_check(conn, user_id, scan_id, rec):
 RUNNING_SCANS = {}   # user_id -> {"stop": Event, "thread": Thread}
 RUNNING_MOTUS = {}   # user_id -> {"stop": Event, "thread": Thread}
 
-# Scan speed (like the original site): several MCs are checked at once
-# and SAFER requests rotate through proxies — about 5-7 checks/sec
-# instead of ~1/sec. Tune with ROAD_SCAN_WORKERS (default 10).
-SCAN_WORKERS = 10
+# Scan speed: several MCs checked at once, SAFER requests rotating
+# over egress IPs. More configured egresses (relays/proxies) = more
+# parallel checks before any one IP is rate-limited, so the default
+# worker count adapts: 10 + 4 per extra egress, capped at 20. The
+# per-egress cooldown still slows a blocked IP down automatically.
+# ROAD_SCAN_WORKERS overrides.
+def _default_scan_workers():
+    egresses = 1  # direct
+    for env_name in ("ROAD_SAFER_RELAY_URLS", "ROAD_SAFER_RELAY_URL",
+                     "ROAD_PROXIES"):
+        egresses += len([x for x in
+                         os.environ.get(env_name, "").split(",")
+                         if x.strip()])
+    return min(20, 10 + 4 * max(0, egresses - 1))
+
+
+SCAN_WORKERS = _default_scan_workers()
 try:
-    SCAN_WORKERS = max(1, int(os.environ.get("ROAD_SCAN_WORKERS", "10")))
+    if os.environ.get("ROAD_SCAN_WORKERS"):
+        SCAN_WORKERS = max(1, int(os.environ["ROAD_SCAN_WORKERS"]))
 except (TypeError, ValueError):
-    # A bad env value must never crash startup — fall back to 10.
-    SCAN_WORKERS = 10
+    SCAN_WORKERS = _default_scan_workers()
 _DB_WRITE_LOCK = threading.Lock()  # serialise SQLite writes from workers
 
 # --- global scan concurrency cap -----------------------------------------
 # One user (or several users together) must not be able to exhaust the
 # free tier or get SAFER to rate-limit the server IP: at most
 # ROAD_MAX_CONCURRENT_SCANS scans + Motus runs may be running at once
-# across ALL users (default 3). The cap is a per-process semaphore —
-# gunicorn runs a single worker (gunicorn.conf.py: workers=1), so one
+# across ALL users (default 3). The cap is a per-process semaphore. # gunicorn runs a single worker (gunicorn.conf.py: workers=1), so one
 # process is the whole server. A start/resume/Motus launch acquires a
 # slot non-blocking; the background thread releases it in its finally
 # block when the run ends. When the cap is hit the launch is REFUSED
-# with SCAN_BUSY_MESSAGE ("Server is busy — try again in a bit") and
-# HTTP 503 / a flash message — never a hang, never a 500. The
+# with SCAN_BUSY_MESSAGE ("Server is busy. Try again in a bit") and
+# HTTP 503 / a flash message. Never a hang, never a 500. The
 # per-user one-scan rule and the Demo 10,000-MC cap are untouched and
 # are still checked first; this cap only limits the server-wide total.
 try:
     MAX_CONCURRENT_SCANS = max(
         1, int(os.environ.get("ROAD_MAX_CONCURRENT_SCANS", "3")))
 except (TypeError, ValueError):
-    # A bad env value must never crash startup — fall back to 3.
+    # A bad env value must never crash startup. Fall back to 3.
     MAX_CONCURRENT_SCANS = 3
-SCAN_BUSY_MESSAGE = "Server is busy — try again in a bit."
+SCAN_BUSY_MESSAGE = "Server is busy. Try again in a bit."
 _SCAN_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_SCANS)
 
 
@@ -1410,7 +1426,7 @@ def _acquire_scan_slot():
 
 def _release_scan_slot():
     """Release one global scan slot. Safe to call when no slot is held
-    (e.g. a run_scan invoked directly in tests) — BoundedSemaphore
+    (e.g. a run_scan invoked directly in tests). BoundedSemaphore
     raises ValueError on over-release, which is swallowed here."""
     try:
         _SCAN_SEMAPHORE.release()
@@ -1423,7 +1439,7 @@ def _release_scan_slot():
 # (a 10,000-MC scan writes 20,000 rows). Keep the last 90 days
 # (ROAD_LOG_RETENTION_DAYS); pruning runs when a scan / Motus run
 # finishes, when the tables were just written to anyway. LOG ROWS
-# ONLY — carriers, scans, motus_runs, notes, error_mcs and every
+# ONLY. Carriers, scans, motus_runs, notes, error_mcs and every
 # other table are never touched.
 try:
     LOG_RETENTION_DAYS = max(
@@ -1439,7 +1455,7 @@ def _prune_old_logs():
     scan_log.checked_at is only a time (HH:MM:SS), so scan_log rows are
     pruned through their parent scan / Motus run start date instead;
     a scan_log row whose parent is gone is left alone (never delete
-    what cannot be dated). Best-effort: never raises — a prune
+    what cannot be dated). Best-effort: never raises. A prune
     failure must not fail the scan that just finished.
     Returns (scan_log_deleted, check_history_deleted)."""
     try:
@@ -1469,8 +1485,7 @@ def _prune_old_logs():
 
 # --- list pagination -------------------------------------------------------
 # Long HTML lists (Qualified Carriers, History, Error MCs) render ~50
-# rows per page with prev/next links. CSV exports stay full-export —
-# the export path runs before pagination and is never sliced.
+# rows per page with prev/next links. CSV exports stay full-export. # the export path runs before pagination and is never sliced.
 PAGE_SIZE = 50
 
 
@@ -1495,8 +1510,8 @@ def _paginate_rows(rows, page):
 
 def _page_links(endpoint, base_args, page, pages):
     """Prev/next URLs for a paginated list, keeping every other query
-    param (filters, scan_id, sort, ...). base_args must not contain
-    'page' — it is set here. Returns (prev_url_or_None,
+    param (filters, scan_id, sort,..). base_args must not contain
+    'page'. It is set here. Returns (prev_url_or_None,
     next_url_or_None)."""
     args = {k: v for k, v in base_args.items() if k != "page"}
     prev_url = url_for(endpoint, page=page - 1, **args) if page > 1 else None
@@ -1508,7 +1523,7 @@ def _page_links(endpoint, base_args, page, pages):
 def mark_stale_scans_paused(user_id):
     """A scan whose DB row still says 'running' but has no live thread is a
     leftover from an earlier session (e.g. the server restarted mid-scan).
-    It must never restart on its own — mark it Paused so it only continues
+    It must never restart on its own. Mark it Paused so it only continues
     when the user presses Resume Scan."""
     if user_id in RUNNING_SCANS:
         return
@@ -1523,7 +1538,7 @@ def mark_stale_scans_paused(user_id):
 
 
 def _failed_rec(identifier, exc):
-    """Error-shaped record for a check that raised unexpectedly — one bad
+    """Error-shaped record for a check that raised unexpectedly. One bad
     MC must never kill the scan."""
     return {"mc_number": str(identifier), "status": "Error",
             "note": "Check failed: %s" % exc, "qualified": False,
@@ -1534,30 +1549,48 @@ def _failed_rec(identifier, exc):
             "state": "", "phone": "", "power_units": ""}
 
 
+def _scan_cache_ttl():
+    """Seconds a found SAFER record may be reused by a repeat scan
+    (ROAD_SCAN_CACHE_TTL, default 600; 0 = always fetch live). An
+    authority change inside the window is seen after expiry."""
+    try:
+        return max(0.0, float(os.environ.get("ROAD_SCAN_CACHE_TTL", "600")))
+    except (TypeError, ValueError):
+        return 600.0
+
+
 def _safe_check_mc(mc, cargo_types):
-    # Scans always fetch LIVE SAFER data — the snapshot cache is for
-    # single / bulk searches only (see safer.py). A cached record
-    # would silently miss authority changes mid-scan.
+    # Repeat scans reuse found records for a short TTL instead of
+    # re-hammering SAFER (see _scan_cache_ttl); classification is
+    # recomputed from the record every time.
     # The TypeError fallback keeps older two-argument check_mc doubles
-    # (tests, and any other caller that replaced check_mc) working: a
-    # double that does not accept use_cache gets the plain call.
+    # (tests, and any other caller that replaced check_mc) working.
+    ttl = _scan_cache_ttl()
     try:
         try:
-            return check_mc(mc, cargo_types, use_cache=False)
+            return check_mc(mc, cargo_types, use_cache=ttl > 0,
+                            cache_ttl=ttl or None)
         except TypeError:
-            return check_mc(mc, cargo_types)
+            try:
+                return check_mc(mc, cargo_types, use_cache=False)
+            except TypeError:
+                return check_mc(mc, cargo_types)
     except Exception as exc:
         return _failed_rec(mc, exc)
 
 
 def _safe_check_usdot(usdot, cargo_types):
-    # Same live-only rule as _safe_check_mc (Motus runs are scans),
-    # same fallback for older two-argument doubles.
+    # Same short-TTL scan cache as _safe_check_mc, same fallbacks.
+    ttl = _scan_cache_ttl()
     try:
         try:
-            return check_usdot(usdot, cargo_types, use_cache=False)
+            return check_usdot(usdot, cargo_types, use_cache=ttl > 0,
+                               cache_ttl=ttl or None)
         except TypeError:
-            return check_usdot(usdot, cargo_types)
+            try:
+                return check_usdot(usdot, cargo_types, use_cache=False)
+            except TypeError:
+                return check_usdot(usdot, cargo_types)
     except Exception as exc:
         return _failed_rec(usdot, exc)
 
@@ -1566,7 +1599,7 @@ def _write_scan_result(user_id, scan_db_id, scan_id, rec,
                        current_mc=None):
     """Persist one finished check: log + qualified/error rows + counters.
 
-    Runs under the write lock — SQLite writes from parallel workers must
+    Runs under the write lock. SQLite writes from parallel workers must
     not interleave. current_mc is the scan engine's contiguous
     watermark (highest MC with every MC up to it final); resume
     continues after it and never skips a still-retrying MC. Callers
@@ -1585,7 +1618,7 @@ def _write_scan_result(user_id, scan_db_id, scan_id, rec,
                 # IGNORE with, and adding one would fail on live DBs
                 # that already hold duplicates.)
                 # Upsert: a re-scan of the same MC must not add a
-                # second row for the same user+MC+source — instead the
+                # second row for the same user+MC+source. Instead the
                 # existing row is refreshed (new scan_id, fresh SAFER
                 # data, new checked_at), so per-scan lists stay right.
                 row = conn.execute(
@@ -1641,7 +1674,7 @@ def _count_scan_write_error(user_id, scan_db_id, scan_id, rec,
                             current_mc=None):
     """Best-effort fallback when _write_scan_result itself fails: count
     that MC as an error so the scan keeps going and the user sees it.
-    Never raises — a failure here must not kill the scan either."""
+    Never raises. A failure here must not kill the scan either."""
     mc = str(rec.get("mc_number") or "")
     try:
         mc_int = int(mc)
@@ -1655,7 +1688,7 @@ def _count_scan_write_error(user_id, scan_db_id, scan_id, rec,
                     "INSERT INTO error_mcs (user_id, scan_id, source,"
                     " mc_number, error, checked_at) VALUES (?,?,?,?,?,?)",
                     (user_id, scan_id, "scan", mc,
-                     "Could not save this check — please retry this MC.",
+                     "Could not save this check. Please retry this MC.",
                      now_str()))
                 conn.execute(
                     "UPDATE scans SET current_mc=MAX(COALESCE(current_mc,0),?),"
@@ -1671,7 +1704,7 @@ def _count_scan_write_error(user_id, scan_db_id, scan_id, rec,
 
 
 # --- scan retry queue ------------------------------------------------------
-# A fetch Error during a scan is usually transient — above all SAFER
+# A fetch Error during a scan is usually transient. Above all SAFER
 # rate-limiting/blocking the egress IP after ~500 fast checks (HTTP
 # 403/429). Recording those MCs as final Errors and marching on was the
 # "500 ke baad sab error" bug: the whole rest of the range errored and
@@ -1719,13 +1752,19 @@ def run_scan(user_id, scan_db_id, scan_id, start_mc, end_mc, cargo_types,
              fleet=(None, None), commodity=None):
     """Background thread: walk an MC range, checking each against SAFER.
 
-    Sliding window: SCAN_WORKERS checks are always in flight and a
-    finished check is replaced immediately (the old chunk-of-10 barrier
-    let the slowest MC stall the other nine). Failed checks go to the
-    retry queue described above instead of becoming instant Errors.
+    Census pre-filter first (safer.fetch_census_batch): batches of MCs
+    are looked up in the FMCSA Company Census in ONE Socrata query;
+    MCs census proves cannot qualify are recorded as Skip without a
+    SAFER call, candidates are SAFER-verified (Qualified only after
+    SAFER), and any census failure sends the batch down the SAFER
+    path. ROAD_CENSUS_PREFILTER=0 disables it.
 
-    current_mc is a contiguous watermark — the highest MC such that
-    every MC up to it has a final result — so Stop + Resume never
+    Sliding window: SCAN_WORKERS SAFER checks are always in flight and
+    a finished check is replaced immediately. Failed checks go to the
+    retry queue instead of becoming instant Errors.
+
+    current_mc is a contiguous watermark. The highest MC such that
+    every MC up to it has a final result. So Stop + Resume never
     skips an MC that was still retrying/in flight (it may re-check a
     few already-finished MCs after the watermark; writes dedupe).
 
@@ -1733,6 +1772,10 @@ def run_scan(user_id, scan_db_id, scan_id, start_mc, end_mc, cargo_types,
     commodity the scan-time Commodity filter (see dashboard form)."""
     stop = RUNNING_SCANS[user_id]["stop"]
     started = time.time()
+    commodity_keywords = None
+    if commodity:
+        commodity_keywords = (COMMODITIES.get(commodity) or {}).get(
+            "keywords")
     try:
         pending = deque(range(start_mc, end_mc + 1))
         attempts = {}
@@ -1741,12 +1784,84 @@ def run_scan(user_id, scan_db_id, scan_id, start_mc, end_mc, cargo_types,
         pause_until = 0.0
         in_flight = {}
         last_demo_check = 0.0
+        census_rows = {}
+        census_checked = set()
+
+        def finalize(mc, rec):
+            """Apply scan filters, advance the watermark, persist."""
+            nonlocal watermark
+            if rec.get("qualified"):
+                if commodity and not carrier_matches_commodity(
+                        rec.get("cargo_carried") or [], commodity):
+                    rec["qualified"] = False
+                    rec["status"] = "Skipped: Cargo mismatch"
+                    rec["note"] = ("Does not haul %s" % commodity)
+            if rec.get("qualified"):
+                min_pu, max_pu = fleet
+                if not _fleet_in_range(rec.get("power_units"),
+                                       min_pu, max_pu):
+                    if min_pu is not None and max_pu is not None:
+                        rng = "%d to %d" % (min_pu, max_pu)
+                    elif min_pu is not None:
+                        rng = "at least %d" % min_pu
+                    else:
+                        rng = "at most %d" % max_pu
+                    rec["qualified"] = False
+                    rec["status"] = "Skipped: Fleet size"
+                    rec["note"] = ("Fleet size %s power units is"
+                                   " outside the %s range"
+                                   % (rec.get("power_units")
+                                      or "unknown", rng))
+            completed.add(mc)
+            while watermark + 1 in completed:
+                watermark += 1
+                completed.discard(watermark)
+            try:
+                _write_scan_result(user_id, scan_db_id, scan_id,
+                                   rec, current_mc=watermark)
+            except Exception:
+                # One failed write must not kill the scan: count that
+                # MC as a final error and keep going.
+                app.logger.exception(
+                    "Scan %s: failed to write result for MC %s",
+                    scan_id, rec.get("mc_number"))
+                _count_scan_write_error(
+                    user_id, scan_db_id, scan_id, rec,
+                    current_mc=watermark)
+
+        def census_fetch_ahead():
+            """Fetch the next census batch for unchecked pending MCs.
+
+            Runs on the scan thread while SAFER checks are in flight,
+            so the query overlaps them; only the first batch delays
+            the scan start. Failure marks the batch checked (all
+            candidates). Safer's census cooldown stops re-querying."""
+            if not census_prefilter_enabled():
+                return
+            batch = []
+            for mc in pending:
+                if mc not in census_checked:
+                    batch.append(mc)
+                    if len(batch) >= census_batch_size():
+                        break
+            if not batch:
+                return
+            try:
+                rows = fetch_census_batch(batch)
+            except Exception:
+                app.logger.exception("Census pre-filter failed")
+                rows = None
+            census_checked.update(batch)
+            if rows:
+                census_rows.update(
+                    {int(mc): row for mc, row in rows.items()})
+
         with concurrent.futures.ThreadPoolExecutor(
                 max_workers=SCAN_WORKERS) as ex:
             while pending or in_flight:
                 if stop.is_set():
                     break
-                # A demo trial can end while a scan is running — stop
+                # A demo trial can end while a scan is running. Stop
                 # the run instead of checking for free (checked every
                 # few seconds; it is a DB read).
                 now = time.monotonic()
@@ -1756,13 +1871,52 @@ def run_scan(user_id, scan_db_id, scan_id, start_mc, end_mc, cargo_types,
                         stop.set()
                         break
                 if now >= pause_until:
-                    while (pending and len(in_flight) < SCAN_WORKERS
-                           and not stop.is_set()):
-                        mc = pending.popleft()
+                    census_fetch_ahead()
+                    while pending and not stop.is_set():
+                        # Fetch the next census batch as soon as the
+                        # front MC is unchecked. Otherwise MCs past
+                        # the first batch would go to SAFER unverified
+                        # by census while workers are free.
+                        if pending[0] not in census_checked:
+                            census_fetch_ahead()
+                        # Census-proven skips finalize instantly and
+                        # never occupy a SAFER worker slot.
+                        mc = pending[0]
+                        row = census_rows.get(mc)
+                        skip_rec = census_skip_record(
+                            mc, row, cargo_types, fleet=fleet,
+                            commodity_keywords=commodity_keywords,
+                            commodity=commodity) if row else None
+                        if skip_rec is not None:
+                            pending.popleft()
+                            finalize(mc, skip_rec)
+                            continue
+                        if len(in_flight) >= SCAN_WORKERS:
+                            # Workers full: still finalize census
+                            # skips sitting behind candidates.
+                            ahead = None
+                            for cand in list(pending)[:250]:
+                                row2 = census_rows.get(cand)
+                                rec2 = census_skip_record(
+                                    cand, row2, cargo_types,
+                                    fleet=fleet,
+                                    commodity_keywords=commodity_keywords,
+                                    commodity=commodity) if row2 else None
+                                if rec2 is not None:
+                                    ahead = (cand, rec2)
+                                    break
+                            if ahead is None:
+                                break
+                            pending.remove(ahead[0])
+                            finalize(ahead[0], ahead[1])
+                            continue
+                        pending.popleft()
                         attempts[mc] = attempts.get(mc, 0) + 1
                         in_flight[ex.submit(
                             _safe_check_mc, mc, cargo_types)] = mc
                 if not in_flight:
+                    if not pending:
+                        break
                     # Paused for the SAFER cooldown with nothing
                     # running: wait stop-aware, then retry.
                     wait_s = max(0.0, pause_until - time.monotonic())
@@ -1800,46 +1954,7 @@ def run_scan(user_id, scan_db_id, scan_id, start_mc, end_mc, cargo_types,
                                 # end while other MCs proceed.
                                 pending.append(mc)
                             continue
-                    if rec.get("qualified"):
-                        # Scan-time Commodity filter (see docstring).
-                        if commodity and not carrier_matches_commodity(
-                                rec.get("cargo_carried") or [], commodity):
-                            rec["qualified"] = False
-                            rec["status"] = "Skip — Cargo mismatch"
-                            rec["note"] = ("Does not haul %s" % commodity)
-                    if rec.get("qualified"):
-                        # Scan-time Fleet Size filter (see docstring).
-                        min_pu, max_pu = fleet
-                        if not _fleet_in_range(rec.get("power_units"),
-                                               min_pu, max_pu):
-                            if min_pu is not None and max_pu is not None:
-                                rng = "%d–%d" % (min_pu, max_pu)
-                            elif min_pu is not None:
-                                rng = "at least %d" % min_pu
-                            else:
-                                rng = "at most %d" % max_pu
-                            rec["qualified"] = False
-                            rec["status"] = "Skip — Fleet size"
-                            rec["note"] = ("Fleet size %s power units is"
-                                           " outside the %s range"
-                                           % (rec.get("power_units")
-                                              or "unknown", rng))
-                    completed.add(mc)
-                    while watermark + 1 in completed:
-                        watermark += 1
-                        completed.discard(watermark)
-                    try:
-                        _write_scan_result(user_id, scan_db_id, scan_id,
-                                           rec, current_mc=watermark)
-                    except Exception:
-                        # One failed write must not kill the scan: count
-                        # that MC as a final error and keep going.
-                        app.logger.exception(
-                            "Scan %s: failed to write result for MC %s",
-                            scan_id, rec.get("mc_number"))
-                        _count_scan_write_error(
-                            user_id, scan_db_id, scan_id, rec,
-                            current_mc=watermark)
+                    finalize(mc, rec)
             for fut in in_flight:
                 fut.cancel()
     finally:
@@ -1855,9 +1970,10 @@ def run_scan(user_id, scan_db_id, scan_id, start_mc, end_mc, cargo_types,
             conn.close()
         RUNNING_SCANS.pop(user_id, None)
         # The global scan slot is released when the run ends, and old
-        # log rows are pruned now (see _prune_old_logs — log rows only).
+        # log rows are pruned now (see _prune_old_logs. Log rows only).
         _release_scan_slot()
         _prune_old_logs()
+
 
 
 def _write_motus_result(user_id, run_db_id, kind, usdot, rec):
@@ -2036,18 +2152,29 @@ def _detail_result(rec, param, with_inspections=True):
     value = rec.get("mc_number") if param == "MC_MX" else (
         rec.get("usdot_number") or rec.get("mc_number"))
     dot = rec.get("usdot_number") or ""
-    if dot and not rec.get("owner_officer"):
+    # Officer (Census) and inspections (SMS) are independent calls.     # run them in parallel; sequential they stacked two network waits
+    # on every detail view. Inspections: detail page only, never
+    # during scans; a failed/slow fetch returns None (no box shown).
+    want_officer = bool(dot and not rec.get("owner_officer"))
+    want_inspections = bool(with_inspections and dot)
+    if want_officer and want_inspections:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            officer_fut = pool.submit(fetch_company_officer, dot)
+            inspections_fut = pool.submit(fetch_inspections, dot)
+            rec["owner_officer"] = officer_fut.result()
+            rec["inspections"] = inspections_fut.result()
+    elif want_officer:
         rec["owner_officer"] = fetch_company_officer(dot)
-    # FMCSA SMS roadside inspections — detail page only, never during
-    # scans (this function is only called from the public carrier
-    # search). A failed/slow SMS fetch returns None and the detail page
-    # simply shows no inspections box.
-    rec["inspections"] = fetch_inspections(dot) if (with_inspections and dot) else None
-    # When this SAFER snapshot was checked (UTC) — shown as "Last updated"
+        rec["inspections"] = None
+    elif want_inspections:
+        rec["inspections"] = fetch_inspections(dot)
+    else:
+        rec["inspections"] = None
+    # When this SAFER snapshot was checked (UTC). Shown as "Last updated"
     # on the detail page so a caller can see how fresh the data is.
     rec["checked_at"] = datetime.now(timezone.utc).strftime("%d %b %Y, %I:%M %p UTC")
     # Cargo-based estimate of the carrier's truck types (SAFER records
-    # no truck type) — shown in the "Expected Truck" box on the detail.
+    # no truck type). Shown in the "Expected Truck" box on the detail.
     # A BROKER, or a carrier with 0 power units, has no trucks to
     # estimate from: the cargo vote would list up to 10 truck types
     # and mislead a caller, so show "Not enough info" instead.
@@ -2066,7 +2193,7 @@ def _detail_result(rec, param, with_inspections=True):
 
 def _local_carriers_by_phone(digits, user_id=None):
     """Saved carriers of THIS user whose phone contains these digits
-    (any format). Anonymous visitors get nothing — saved carriers
+    (any format). Anonymous visitors get nothing. Saved carriers
     belong to the user who checked them, never to the public."""
     if len(digits) < 7 or not user_id:
         return []
@@ -2121,14 +2248,14 @@ def _name_search(q, user_id=None):
         if rows:
             return {"kind": "local_matches", "rows": rows,
                     "heading": "Saved carriers matching this name",
-                    "note": "Live SAFER name search is unavailable right now — showing carriers we already checked."}
+                    "note": "Live SAFER name search is unavailable right now. Showing carriers we already checked."}
         return {"kind": "message",
                 "text": "SAFER name search is unavailable right now. Try an MC or USDOT number instead."}
     if not matches:
         rows = _local_carriers_by_name(q, user_id)
         if rows:
             return {"kind": "local_matches", "rows": rows,
-                    "heading": "No live SAFER match — saved carriers matching this name"}
+                    "heading": "No live SAFER match. Saved carriers matching this name"}
         return {"kind": "message",
                 "text": "No carrier named \u201c%s\u201d found on SAFER, and none in our checked carriers either. Check the spelling or search by MC / USDOT." % q}
     if len(matches) == 1:
@@ -2162,7 +2289,7 @@ def _run_carrier_search(q, stype, user_id=None):
                     "heading": "Saved carriers with this phone number"}
         if not user_id:
             return {"kind": "message",
-                    "text": "Phone search looks through saved carriers — sign in to search yours, or search by MC or USDOT for a live SAFER check."}
+                    "text": "Phone search looks through saved carriers. Sign in to search yours, or search by MC or USDOT for a live SAFER check."}
         return {"kind": "message",
                 "text": "No carrier with this phone number in our checked carriers yet \u2014 search by MC or USDOT for a live SAFER check."}
     if stype == "email":
@@ -2178,9 +2305,9 @@ def _run_carrier_search(q, stype, user_id=None):
     stripped = q.strip()
     digits = _digits(q)
     if stripped.isdigit() and len(stripped) <= 8:
-        # Could be a USDOT or an MC — check both, like CarrierChk does.
+        # Could be a USDOT or an MC. Check both, like CarrierChk does.
         # A record only counts as a real alternative when SAFER returns a
-        # usable carrier (an inactive record has no name — it is not a
+        # usable carrier (an inactive record has no name. It is not a
         # second carrier, just a stale number).
         dot = check_usdot(stripped, ("general", "fresh", "reefer"),
                           direct_first=True)
@@ -2217,7 +2344,7 @@ BULK_MAX_LINES = 50
 # Bulk deadline: a 50-line bulk run can otherwise exceed the 120 s
 # gunicorn worker timeout (worst case ~200 s: an auto-detect line costs
 # up to ~40 s when SAFER is slow) and die with no results at all. The
-# wait is capped at ROAD_BULK_DEADLINE_SECONDS (default 75 s — safely
+# wait is capped at ROAD_BULK_DEADLINE_SECONDS (default 75 s. Safely
 # under the 120 s timeout); lines still running at the deadline come
 # back as "Not checked" rows and the result is flagged partial, so the
 # user sees what finished and what to retry instead of a bare 500.
@@ -2257,11 +2384,11 @@ def _bulk_line_check(line):
                           check_usdot(num, ("general", "fresh", "reefer")))]
     digits = _digits(s)
     if not digits or not digits.isdigit() or len(digits) > 8:
-        return [{"input": s, "kind": "—", "mc_number": "",
+        return [{"input": s, "kind": "Unknown", "mc_number": "",
                  "usdot_number": "", "legal_name": "", "city": "",
                  "state": "", "phone": "", "status": "Error",
                  "authority_status": "", "cargo": "", "qualified": False,
-                 "note": "Not a valid MC or DOT number — one number per line."}]
+                 "note": "Not a valid MC or DOT number. One number per line."}]
     dot = check_usdot(digits, ("general", "fresh", "reefer"))
     mc = check_mc(digits, ("general", "fresh", "reefer"))
 
@@ -2286,7 +2413,7 @@ def _run_bulk_search(raw):
     in parallel. Returns the bulk result dict. The run is deadline-
     bounded (BULK_DEADLINE_SECONDS): lines still running when the
     deadline hits are returned as "Not checked" rows and the result
-    is flagged partial — the user gets what finished instead of a
+    is flagged partial. The user gets what finished instead of a
     worker timeout with nothing."""
     lines = [ln.strip() for ln in (raw or "").splitlines() if ln.strip()]
     seen, uniq = set(), []
@@ -2309,7 +2436,7 @@ def _run_bulk_search(raw):
                 try:
                     rows.extend(fut.result())
                 except Exception as exc:
-                    rows.append({"input": ln, "kind": "—", "mc_number": "",
+                    rows.append({"input": ln, "kind": "Unknown", "mc_number": "",
                                  "usdot_number": "", "legal_name": "",
                                  "city": "", "state": "", "phone": "",
                                  "status": "Error", "authority_status": "",
@@ -2319,12 +2446,12 @@ def _run_bulk_search(raw):
                 # Past the deadline: report the line as not checked
                 # rather than dropping it silently.
                 unchecked += 1
-                rows.append({"input": ln, "kind": "—", "mc_number": "",
+                rows.append({"input": ln, "kind": "Unknown", "mc_number": "",
                              "usdot_number": "", "legal_name": "",
                              "city": "", "state": "", "phone": "",
                              "status": "Not checked", "authority_status": "",
                              "cargo": "", "qualified": False,
-                             "note": "Not checked — the bulk search ran out"
+                             "note": "Not checked. The bulk search ran out"
                                      " of time. Try this number on its own."})
     finally:
         # Do NOT wait for stragglers: a hung SAFER fetch would hold
@@ -2342,7 +2469,7 @@ def _run_bulk_search(raw):
 
 @app.route("/search", methods=["GET", "POST"])
 def carrier_search():
-    """Public carrier search — no login needed. MC, USDOT, phone, email
+    """Public carrier search. No login needed. MC, USDOT, phone, email
     or company name; live SAFER data for numbers and names, the
     logged-in user's OWN saved carriers for phone/name reverse lookup
     (anonymous visitors never see saved carriers). Bulk mode checks a
@@ -2351,13 +2478,13 @@ def carrier_search():
     # Single Search is the only single-search mode (its type dropdown
     # defaults to Auto-detect, so a separate Auto mode is redundant).
     # An old ?mode=auto link/bookmark is normalized to single, never an
-    # error — the single form with Auto-detect behaves the same way.
+    # error. The single form with Auto-detect behaves the same way.
     mode = (request.values.get("mode") or "single").strip().lower()
     if mode not in ("single", "bulk"):
         mode = "single"
     q = (request.values.get("q") or "").strip()
     # An explicit type (from the disambiguation "View record" links or the
-    # Single Search form) always wins — even when mode is absent and
+    # Single Search form) always wins. Even when mode is absent and
     # defaults to "single". Only fall back to auto-detect when no type was
     # given at all. (Previously `mode == "auto"` forced stype back to
     # "auto", so the disambiguation links and Single Search with a chosen
@@ -2374,7 +2501,7 @@ def carrier_search():
         bulk_limit = 30 if user else 10  # per hour
         if _rate_limited(("bulk", request.remote_addr), bulk_limit, 3600):
             result = {"kind": "message",
-                      "text": "Too many bulk searches from this address — please try again later."}
+                      "text": "Too many bulk searches from this address. Please try again later."}
             return render_template("search.html", user=user, q=q, stype=stype,
                                    result=result, mode=mode, bulk=bulk), 429
         try:
@@ -2386,7 +2513,7 @@ def carrier_search():
     elif q:
         if _rate_limited(("search", request.remote_addr), 30, 60):
             result = {"kind": "message",
-                      "text": "Too many searches from this address — please wait a minute and try again."}
+                      "text": "Too many searches from this address. Please wait a minute and try again."}
             return render_template("search.html", user=user, q=q, stype=stype,
                                    result=result, mode=mode, bulk=bulk), 429
         try:
@@ -2429,7 +2556,7 @@ def login():
                     error = "Enter a valid email address."
                 elif _invite_required() and not _invite_valid(
                         request.form.get("invite_code")):
-                    # H2 (2026-12-10): invite gate — checked before any
+                    # H2 (2026-12-10): invite gate. Checked before any
                     # DB lookup or code send, on both the kill-switch
                     # paths below. Admin manual creation bypasses it.
                     error = ("A valid invite code is required to sign up. "
@@ -2439,21 +2566,21 @@ def login():
                 elif conn.execute("SELECT email FROM closed_demos WHERE email=?",
                                   (email,)).fetchone():
                     # A Demo account that was auto-closed can never sign
-                    # up again with the same email — it must pay $5/month
+                    # up again with the same email. It must pay $5/month
                     # (owner's call) instead of getting a fresh trial.
                     # Admin manual creation bypasses this (separate route).
                     error = DEMO_BLOCKED_MESSAGE
                 elif conn.execute("SELECT id FROM users WHERE email=? AND blocked=1",
                                   (email,)).fetchone():
                     # Owner block: a blocked email can never sign up
-                    # again — no code is sent. Separate from the
+                    # again. No code is sent. Separate from the
                     # closed-Demo blocklist above; the messages differ.
                     error = BLOCKED_MESSAGE
                 elif conn.execute("SELECT id FROM users WHERE email=? OR username=?",
                                   (email, username)).fetchone():
                     if not _email_auth_enabled():
                         # Kill-switch OFF: the pre-verification
-                        # behaviour — a plain "already exists" error.
+                        # behaviour. A plain "already exists" error.
                         # (The generic reply below only applies while
                         # codes are being sent.)
                         error = ("An account with this email or username already exists. "
@@ -2461,7 +2588,7 @@ def login():
                     else:
                         # Enumeration fix: the reply is the SAME generic
                         # message as a fresh signup, and no code is sent
-                        # and no pending row is created — an attacker
+                        # and no pending row is created. An attacker
                         # cannot tell whether the email/username exists.
                         return render_template(
                             "login.html", error="",
@@ -2474,7 +2601,7 @@ def login():
                             signup_verify=True, signup_email=email)
                 else:
                     if not _email_auth_enabled():
-                        # Kill-switch OFF: no verification step — create
+                        # Kill-switch OFF: no verification step. Create
                         # the account immediately, exactly as signup did
                         # before email verification existed (7-day Demo
                         # trial; the guards above already ran). No code
@@ -2505,7 +2632,7 @@ def login():
                     # Signup email verification (Zack 2026-11-21): the
                     # account is created ONLY after the user proves
                     # they own the email with a 6-digit code. No user
-                    # row exists until then — the pending signup
+                    # row exists until then. The pending signup
                     # (username + hashed password) lives server-side
                     # in pending_signups, and the final creation step
                     # reads it from there, never from client data.
@@ -2538,7 +2665,7 @@ def login():
                     if not ok:
                         # The pending row is already stored; without a
                         # sent email its code can never be used (it
-                        # expires in 10 minutes) — but drop it anyway
+                        # expires in 10 minutes). But drop it anyway
                         # so a later misconfiguration cannot leak a
                         # live code.
                         conn.execute("UPDATE pending_signups SET used=1"
@@ -2576,7 +2703,7 @@ def login():
                 if ok and _is_blocked(user):
                     # Owner block: refused at login, even with the right
                     # password. Checked only after the password checks
-                    # out — like the expired-Demo close below — so a
+                    # out. Like the expired-Demo close below. So a
                     # wrong password never reveals the block. No
                     # session is created and nothing is deleted.
                     conn.execute(
@@ -2588,7 +2715,7 @@ def login():
                     return render_template("login.html", error=error)
                 if ok:
                     # Auto-close: a Demo trial that has ended closes the
-                    # account on login — but only after the password
+                    # account on login. But only after the password
                     # checks out, so a wrong-password attempt deletes
                     # nothing. 2FA never applies here (only the admin
                     # can enable 2FA, and the admin never expires).
@@ -2600,7 +2727,7 @@ def login():
                 if ok and _totp_enabled(user):
                     # Password is right, but 2FA is on for this account:
                     # hold the login at the second step. No login event
-                    # or last-login update yet — those happen in
+                    # or last-login update yet. Those happen in
                     # login_totp once the code checks out.
                     if pyotp is None:
                         error = ("Two-factor verification is unavailable"
@@ -2702,7 +2829,7 @@ def login_otp_request():
     """Email-code sign-in, step 1 submit: email the 6-digit code.
 
     The reply never reveals whether the identifier has an account
-    (same as /forgot) — but a code is only sent when it does. An
+    (same as /forgot). But a code is only sent when it does. An
     expired Demo account is NOT closed here: the code is the
     credential, and closing happens only after it checks out, in
     login_otp_verify (like the password login)."""
@@ -2757,7 +2884,7 @@ def login_otp_request():
     ok, send_error = _send_login_otp_email(user["email"], code)
     if not ok:
         # The code row is already stored; without a sent email it can
-        # never be used (it expires in 10 minutes) — but drop it
+        # never be used (it expires in 10 minutes). But drop it
         # anyway so a later misconfiguration cannot leak a live code.
         conn = store.connect()
         try:
@@ -2826,7 +2953,7 @@ def login_otp_verify():
                     " ip, created_at) VALUES (?,?,?,?,?)",
                     (user["id"], ident, 0, request.remote_addr, now_str()))
             conn.commit()
-            error = ("Too many wrong codes — this code was cancelled. "
+            error = ("Too many wrong codes. This code was cancelled. "
                      "Request a new one.") if cancelled else \
                     "Invalid or expired code. Request a new one."
             return render_template("login.html", error=error,
@@ -2847,7 +2974,7 @@ def login_otp_verify():
                              " WHERE user_id=? AND used=0", (user["id"],))
                 conn.commit()
                 _otp_fails_clear(email_key)
-                error = ("Too many wrong codes — this code was cancelled. "
+                error = ("Too many wrong codes. This code was cancelled. "
                          "Request a new one.")
             else:
                 conn.commit()
@@ -2863,7 +2990,7 @@ def login_otp_verify():
         conn.close()
     if _is_blocked(user):
         # Owner block: a code issued before the block can never be
-        # used after it — and the code is already spent (single-use).
+        # used after it. And the code is already spent (single-use).
         # Checked only after the code checks out, so a wrong code
         # never reveals the block.
         conn = store.connect()
@@ -2915,7 +3042,7 @@ def signup_verify():
     create the account.
 
     The pending signup (username + hashed password) is read from the
-    server-side pending_signups row — never from client data. Wrong
+    server-side pending_signups row. Never from client data. Wrong
     codes share the login rate-limit budget (like login_otp_verify)
     and the per-email guess budget (5 per 15 min); after 5 wrong
     guesses the live code is cancelled. A correct code is single-use.
@@ -2925,7 +3052,7 @@ def signup_verify():
         return redirect(url_for("dashboard"))
     if not _email_auth_enabled():
         # Kill-switch OFF: no pending signup is ever verified while
-        # off — sign up again and the account is created at once.
+        # off. Sign up again and the account is created at once.
         return render_template("login.html", error=SIGNUP_VERIFY_OFF_MESSAGE)
     if _rate_limited(("login", request.remote_addr), 5, 60) or \
             _rate_limited(("login-h", request.remote_addr), 20, 3600):
@@ -2961,7 +3088,7 @@ def signup_verify():
                 " ip, created_at) VALUES (?,?,?,?,?)",
                 (None, email, 0, request.remote_addr, now_str()))
             conn.commit()
-            error = ("Too many wrong codes — this code was cancelled. "
+            error = ("Too many wrong codes. This code was cancelled. "
                      "Request a new one.") if cancelled else \
                     "Invalid or expired code. Request a new one."
             return render_template("login.html", error=error,
@@ -2987,7 +3114,7 @@ def signup_verify():
                              " WHERE email=? AND used=0", (email,))
                 conn.commit()
                 _otp_fails_clear(email)
-                error = ("Too many wrong codes — this code was cancelled. "
+                error = ("Too many wrong codes. This code was cancelled. "
                          "Request a new one.")
             else:
                 conn.commit()
@@ -3012,7 +3139,7 @@ def signup_verify():
         if conn.execute("SELECT id FROM users WHERE email=? AND blocked=1",
                         (pending["email"],)).fetchone():
             # Owner block: the email's account was blocked after the
-            # code was sent — no second account is created.
+            # code was sent. No second account is created.
             return render_template("login.html", error=BLOCKED_MESSAGE)
         if conn.execute("SELECT id FROM users WHERE email=? OR username=?",
                         (pending["email"], pending["username"])).fetchone():
@@ -3021,7 +3148,7 @@ def signup_verify():
                 error="An account with this email or username already exists. Try logging in instead.")
         # Audit fix 4 (same race as the old signup INSERT): the
         # existence check above and this INSERT can race on a
-        # double-click — catch the UNIQUE violation instead of 500'ing.
+        # double-click. Catch the UNIQUE violation instead of 500'ing.
         try:
             conn.execute(
                 "INSERT INTO users (email, username, password_hash, is_admin,"
@@ -3082,7 +3209,7 @@ def signup_verify_resend():
             " ORDER BY id DESC LIMIT 1", (email,)).fetchone()
         if not row:
             # Enumeration fix: same generic message as a successful
-            # resend — no code is sent, and the caller cannot tell
+            # resend. No code is sent, and the caller cannot tell
             # whether a pending signup exists for this email.
             return render_template(
                 "login.html", error="",
@@ -3128,12 +3255,12 @@ def signup_verify_resend():
 def logout():
     # Flask sessions are client-side (signed cookies), so clearing the
     # session alone would leave the old cookie value valid. Bump the
-    # session version first so the old cookie dies for real — this signs
+    # session version first so the old cookie dies for real. This signs
     # the user out on every device.
     user = current_user()
     if user:
         _bump_session_version(user["id"])
-    # Audit fix 1: keep the CSRF token across logout too — a login form
+    # Audit fix 1: keep the CSRF token across logout too. A login form
     # rendered before the logout keeps working. This is safe: the token
     # is not an auth credential, and the session-version bump above has
     # already killed the old login on every device.
@@ -3147,7 +3274,7 @@ def logout():
 @app.route("/forgot", methods=["GET", "POST"])
 def forgot():
     """Request a password reset (H1, 2026-12-10: codes are stored
-    HASHED only — the admin can no longer read a live code off the Admin
+    HASHED only. The admin can no longer read a live code off the Admin
     page). The request is listed on the Admin page (user, time, expiry);
     the admin presses "Generate code" there, a fresh code is created and
     shown to the admin ONCE in a flash message, and the admin relays it
@@ -3158,7 +3285,7 @@ def forgot():
         email = (request.form.get("email") or "").strip().lower()[:254]
         # Audit fix 8: like /reset, limit code requests (5 per 15 min per
         # email) so the admin's Password Reset Requests list cannot be
-        # flooded. Applied before the lookup — never reveal whether the
+        # flooded. Applied before the lookup. Never reveal whether the
         # email has an account.
         if _rate_limited(("forgot", email), 5, 900) or \
                 _rate_limited(("forgot-ip", request.remote_addr), 20, 3600):
@@ -3176,7 +3303,7 @@ def forgot():
                 # H1: the code is hashed at once (same pattern as
                 # login OTP / signup codes) and the plaintext is never
                 # stored, logged, or displayed. Nobody can read this
-                # code back — the admin generates a fresh, shown-once
+                # code back. The admin generates a fresh, shown-once
                 # code for the request instead (see /admin/reset-code).
                 code = "%06d" % secrets.randbelow(1000000)
                 expires = (datetime.now() + timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
@@ -3187,7 +3314,7 @@ def forgot():
                     (user["id"], generate_password_hash(code), now_str(),
                      expires))
                 conn.commit()
-            # L2: the same message either way — never reveal whether the
+            # L2: the same message either way. Never reveal whether the
             # email has an account.
             message = ("If an account exists for that email, a reset was requested. "
                        "Ask the site admin to generate your one-time code, "
@@ -3218,7 +3345,7 @@ def reset_password():
             row = None
             if user:
                 # H1: fetch the newest live reset row and compare the
-                # submitted code against its HASH — the plaintext code
+                # submitted code against its HASH. The plaintext code
                 # is never stored, so it can never be read back or
                 # matched in SQL.
                 row = conn.execute(
@@ -3228,7 +3355,7 @@ def reset_password():
                     row["code_hash"], code):
                 # H2: after 5 failed guesses the live code is invalidated,
                 # so the 6-digit code cannot be brute-forced. The count
-                # lives in SQLite (audit fix 9) — shared across workers.
+                # lives in SQLite (audit fix 9). Shared across workers.
                 fails = _reset_fails_inc(email)
                 if user and fails >= 5:
                     conn.execute("UPDATE password_resets SET used=1"
@@ -3240,7 +3367,7 @@ def reset_password():
                 _reset_fails_clear(email)
                 error = "That code has expired. Request a new one."
             elif len(password) < MIN_PASSWORD_LEN or len(password) > 128:
-                error = "Password must be %d–128 characters." % MIN_PASSWORD_LEN
+                error = "Password must be %d to 128 characters." % MIN_PASSWORD_LEN
             else:
                 conn.execute("UPDATE users SET password_hash=? WHERE id=?",
                              (generate_password_hash(password), user["id"]))
@@ -3301,7 +3428,7 @@ def dashboard():
         totals = conn.execute(
             "SELECT COUNT(*) c, SUM(qualified) q FROM scans WHERE user_id=?",
             (user["id"],)).fetchone()
-        # CSV export has no row cap — show how many carriers the
+        # CSV export has no row cap. Show how many carriers the
         # Download CSV button will export, so the count is visible
         # where the download is offered.
         scan_csv_count = conn.execute(
@@ -3342,7 +3469,7 @@ def api_status():
     user = current_user()
     mark_stale_scans_paused(user["id"])
     if _user_rate_limited(user["id"], "api-status", 180, 60):
-        return jsonify({"ok": False, "error": "Too many requests — try again later."}), 429
+        return jsonify({"ok": False, "error": "Too many requests. Try again later."}), 429
     conn = store.connect()
     try:
         scan = conn.execute(
@@ -3411,7 +3538,7 @@ def api_start_scan():
     # H5: at most 10 scan starts per user per hour.
     if _rate_limited(("scan", user["id"]), 10, 3600):
         return jsonify({"ok": False,
-                        "error": "Too many scans started — try again later."}), 429
+                        "error": "Too many scans started. Try again later."}), 429
     # L5: the one-scan check lives in the database, not only in process
     # memory, so it holds across the 2 gunicorn workers.
     mark_stale_scans_paused(user["id"])
@@ -3436,14 +3563,14 @@ def api_start_scan():
     if _demo_scan_too_big(user, start_mc, end_mc):
         return jsonify({"ok": False,
                         "error": DEMO_SCAN_LIMIT_MESSAGE}), 403
-    # H2 (2026-12-10): Demo daily quota — 10,000 MCs/day in total.
+    # H2 (2026-12-10): Demo daily quota. 10,000 MCs/day in total.
     if user["plan"] == "Demo" and not user["is_admin"]:
         used = _demo_daily_scan_used(user["id"])
         if used + (end_mc - start_mc + 1) > DEMO_DAILY_SCAN_MC:
             return jsonify({"ok": False,
                             "error": DEMO_DAILY_SCAN_MC_MESSAGE}), 403
     # Global scan cap: refuse (503 + clear message) when the server is
-    # already running MAX_CONCURRENT_SCANS scans / Motus runs — the
+    # already running MAX_CONCURRENT_SCANS scans / Motus runs. The
     # slot is held by the background thread until the run ends.
     if not _acquire_scan_slot():
         return jsonify({"ok": False, "error": SCAN_BUSY_MESSAGE}), 503
@@ -3495,7 +3622,7 @@ def api_stop_scan():
     user = current_user()
     if _user_rate_limited(user["id"], "scan-control", 30, 3600):
         return jsonify({"ok": False,
-                        "error": "Too many requests — try again later."}), 429
+                        "error": "Too many requests. Try again later."}), 429
     entry = RUNNING_SCANS.get(user["id"])
     if entry:
         entry["stop"].set()
@@ -3506,7 +3633,7 @@ def api_stop_scan():
 @app.route("/api/resume-scan", methods=["POST"])
 @login_required
 def api_resume_scan():
-    """Resume a Paused or Stopped scan from where it stopped — only when
+    """Resume a Paused or Stopped scan from where it stopped. Only when
     the user presses Resume. A scan never resumes on its own. A
     user-stopped scan keeps status 'Stopped' (it is not a stale
     leftover, which mark_stale_scans_paused marks 'Paused'), but both
@@ -3514,7 +3641,7 @@ def api_resume_scan():
     user = current_user()
     if _user_rate_limited(user["id"], "scan-control", 30, 3600):
         return jsonify({"ok": False,
-                        "error": "Too many requests — try again later."}), 429
+                        "error": "Too many requests. Try again later."}), 429
     if user["id"] in RUNNING_SCANS:
         return jsonify({"ok": False, "error": "A scan is already running."}), 400
     expired, _ = _demo_status(user)
@@ -3582,7 +3709,7 @@ def api_resume_scan():
 def api_scan_csv():
     user = current_user()
     if _user_rate_limited(user["id"], "scan-csv", 30, 3600):
-        return jsonify({"ok": False, "error": "Too many requests — try again later."}), 429
+        return jsonify({"ok": False, "error": "Too many requests. Try again later."}), 429
     conn = store.connect()
     try:
         rows = conn.execute(
@@ -3678,7 +3805,7 @@ def _carrier_filters(args):
 
 
 def _export_args(args, f):
-    """Query args for the Export CSV link, minus 'export' — keeping all
+    """Query args for the Export CSV link, minus 'export'. Keeping all
     repeated ?commodity= values (request.args.items() keeps only the first)."""
     out = {k: v for k, v in args.items() if k != "export"}
     if f["commodities"]:
@@ -3761,7 +3888,7 @@ def qualified():
 def api_star(cid):
     user = current_user()
     if _user_rate_limited(user["id"], "carrier-star", 120, 3600):
-        return jsonify({"ok": False, "error": "Too many requests — try again later."}), 429
+        return jsonify({"ok": False, "error": "Too many requests. Try again later."}), 429
     conn = store.connect()
     try:
         row = conn.execute("SELECT * FROM carriers WHERE id=? AND user_id=?",
@@ -3781,7 +3908,7 @@ def api_star(cid):
 def api_call_status(cid):
     user = current_user()
     if _user_rate_limited(user["id"], "carrier-call", 120, 3600):
-        return jsonify({"ok": False, "error": "Too many requests — try again later."}), 429
+        return jsonify({"ok": False, "error": "Too many requests. Try again later."}), 429
     status = (request.json or {}).get("status", "none")
     if status not in ("call", "callback", "dnc", "none"):
         return jsonify({"ok": False}), 400
@@ -3823,7 +3950,7 @@ def _motus_page(kind, title):
             return redirect(request.path)
         # H5: at most 10 Motus runs per user per hour.
         if _rate_limited(("motus", user["id"]), 10, 3600):
-            flash("Too many Motus runs started — try again later.")
+            flash("Too many Motus runs started. Try again later.")
             return redirect(request.path)
         # L5: the one-run check lives in the database, not only in process
         # memory, so it holds across the 2 gunicorn workers.
@@ -3851,7 +3978,7 @@ def _motus_page(kind, title):
         if len(usdots) > 5000:
             flash("At most 5,000 USDOTs per run.")
             return redirect(request.path)
-        # H2 (2026-12-10): Demo daily quota — 500 Motus USDOTs/day total.
+        # H2 (2026-12-10): Demo daily quota. 500 Motus USDOTs/day total.
         if user["plan"] == "Demo" and not user["is_admin"]:
             if _demo_daily_motus_used(user["id"]) + len(usdots) \
                     > DEMO_DAILY_MOTUS:
@@ -3908,7 +4035,7 @@ def _motus_page(kind, title):
 def api_motus_status():
     user = current_user()
     if _user_rate_limited(user["id"], "motus-status", 180, 60):
-        return jsonify({"ok": False, "error": "Too many requests — try again later."}), 429
+        return jsonify({"ok": False, "error": "Too many requests. Try again later."}), 429
     kind = request.args.get("kind", "motus")
     conn = store.connect()
     try:
@@ -3941,7 +4068,7 @@ def api_motus_status():
 def api_motus_stop():
     user = current_user()
     if _user_rate_limited(user["id"], "motus-stop", 30, 3600):
-        return jsonify({"ok": False, "error": "Too many requests — try again later."}), 429
+        return jsonify({"ok": False, "error": "Too many requests. Try again later."}), 429
     entry = RUNNING_MOTUS.get(user["id"])
     if entry:
         entry["stop"].set()
@@ -3992,8 +4119,8 @@ def restarted():
                 restarted.append({
                     "mc_number": mc,
                     "carrier": carrier_dict(carrier) if carrier else None,
-                    "history": ["%s — %s" % (h["checked_at"],
-                                              h["authority_status"] or "—")
+                    "history": ["%s. %s" % (h["checked_at"],
+                                              h["authority_status"] or "None")
                                 for h in hist],
                 })
         if request.args.get("export") == "csv":
@@ -4028,7 +4155,7 @@ def notes():
     if request.method == "POST":
         # L7: at most 60 note writes/hour per user.
         if _user_rate_limited(user["id"], "notes-write", 60, 3600):
-            flash("Too many notes added — try again later.")
+            flash("Too many notes added. Try again later.")
             return redirect(url_for("notes"))
         # M7: sane length caps on free-text fields.
         mc_number = (request.form.get("mc_number") or "").strip()[:20]
@@ -4036,11 +4163,11 @@ def notes():
         text = (request.form.get("text") or "").strip()
         tags = (request.form.get("tags") or "").strip()[:200]
         if len(text) > 5000:
-            flash("Note text is too long — at most 5,000 characters.")
+            flash("Note text is too long. At most 5,000 characters.")
             return redirect(url_for("notes"))
         conn = store.connect()
         try:
-            # Audit fix 10: whitelist the priority — anything else falls
+            # Audit fix 10: whitelist the priority. Anything else falls
             # back to Normal instead of being stored verbatim.
             priority = request.form.get("priority") or "Normal"
             if priority not in ("Low", "Normal", "High", "Urgent"):
@@ -4069,7 +4196,7 @@ def notes():
 @app.route("/notes/<int:nid>/edit", methods=["GET", "POST"])
 @login_required
 def edit_note(nid):
-    """Edit a note — same ownership scoping and field caps as create."""
+    """Edit a note. Same ownership scoping and field caps as create."""
     user = current_user()
     conn = store.connect()
     try:
@@ -4083,7 +4210,7 @@ def edit_note(nid):
             text = (request.form.get("text") or "").strip()
             tags = (request.form.get("tags") or "").strip()[:200]
             if len(text) > 5000:
-                flash("Note text is too long — at most 5,000 characters.")
+                flash("Note text is too long. At most 5,000 characters.")
                 return redirect(url_for("edit_note", nid=nid))
             priority = request.form.get("priority") or "Normal"
             if priority not in ("Low", "Normal", "High", "Urgent"):
@@ -4155,7 +4282,7 @@ def pickup_lines():
 def add_pickup_line():
     """Owner-only: add a custom pickup line with one or more categories.
 
-    There was no add-line form before — built-in lines live in
+    There was no add-line form before. Built-in lines live in
     pickup_lines.py and only change with a deploy. Custom lines live
     in the custom_pickup_lines table so the owner can add them at
     runtime; they show on the page alongside the built-ins.
@@ -4164,10 +4291,10 @@ def add_pickup_line():
     text = (request.form.get("line") or "").strip()
     cats = [c for c in request.form.getlist("categories") if c in CATEGORIES]
     if not text:
-        flash("Write the line first — the text was empty.")
+        flash("Write the line first. The text was empty.")
         return redirect(url_for("pickup_lines"))
     if len(text) > 500:
-        flash("That line is too long — at most 500 characters.")
+        flash("That line is too long. At most 500 characters.")
         return redirect(url_for("pickup_lines"))
     if not cats:
         flash("Pick at least one category for the line.")
@@ -4227,7 +4354,7 @@ def history():
     conn = store.connect()
     try:
         # Paginated (PAGE_SIZE per page, ?page=): both the scans table
-        # and the Motus runs table share the page — one page of each.
+        # and the Motus runs table share the page. One page of each.
         total_scans = conn.execute(
             "SELECT COUNT(*) FROM scans WHERE user_id=?",
             (user["id"],)).fetchone()[0]
@@ -4344,7 +4471,7 @@ def retry_error(eid):
                     " cargo_carried, cargo_categories, address_line1, city, state, phone,"
                     " power_units, checked_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (user["id"], row["scan_id"], row["source"], rec["mc_number"]) + vals[1:])
-            flash("MC-%s is qualified now — moved to Qualified Carriers."
+            flash("MC-%s is qualified now. Moved to Qualified Carriers."
                   % row["mc_number"])
         elif rec["status"] == "Error":
             conn.execute(
@@ -4352,13 +4479,13 @@ def retry_error(eid):
                 " checked_at) VALUES (?,?,?,?,?,?)",
                 (user["id"], row["scan_id"], row["source"], row["mc_number"],
                  rec.get("note") or "Fetch error", now_str()))
-            flash("MC-%s still has an error — kept in Error MCs."
+            flash("MC-%s still has an error. Kept in Error MCs."
                   % row["mc_number"])
         else:
             # Not Found or a Skip: the retry found no live carrier to
-            # keep, so the row is gone — say so instead of deleting it
+            # keep, so the row is gone. Say so instead of deleting it
             # silently.
-            flash("MC-%s: %s — removed from Error MCs."
+            flash("MC-%s: %s. Removed from Error MCs."
                   % (row["mc_number"],
                      rec.get("note") or rec.get("status") or "No SAFER record"))
         conn.commit()
@@ -4370,7 +4497,7 @@ def retry_error(eid):
 def _daily_chart_svg(daily):
     """Server-side SVG chart: scans per day + qualification rate.
 
-    `daily` is chronological [{d, checked, qualified}, ...]. Bars show
+    `daily` is chronological [{d, checked, qualified},..]. Bars show
     MCs scanned (blue) and qualified (green) per day; the red line is
     the qualification rate (right axis, 0-100%). Pure SVG, no JS and
     no new dependency, so it renders under any CSP. Returns "" when
@@ -4498,7 +4625,7 @@ def settings_page():
             user["id"], "settings-write", 60, 3600):
         return render_template(
             "settings.html", user=user, settings=settings,
-            message="Too many setting changes — try again later.",
+            message="Too many setting changes. Try again later.",
             demo_expired=demo_expired, demo_days_left=demo_days_left,
             access_end_date=_format_access_end(_access_expiry(dict(user))))
     if request.method == "POST":
@@ -4506,10 +4633,10 @@ def settings_page():
         conn = store.connect()
         try:
             if section == "appearance":
-                # Audit fix 10: whitelist the allowed values — anything
+                # Audit fix 10: whitelist the allowed values. Anything
                 # else falls back to the default instead of being stored.
                 # Layout/Sidebar were removed: no compact/collapsed CSS
-                # exists, so they were dead settings — only Theme is
+                # exists, so they were dead settings. Only Theme is
                 # saved, and base.html applies it on every page load.
                 theme = request.form.get("theme") or "Light"
                 if theme not in ("Light", "Dark", "System"):
@@ -4534,7 +4661,7 @@ def settings_page():
                 if not check_password_hash(user["password_hash"], cur):
                     message = "Current password is incorrect."
                 elif len(new) < MIN_PASSWORD_LEN or len(new) > 128:
-                    message = "New password must be %d–128 characters." % MIN_PASSWORD_LEN
+                    message = "New password must be %d to 128 characters." % MIN_PASSWORD_LEN
                 else:
                     conn.execute("UPDATE users SET password_hash=? WHERE id=?",
                                  (generate_password_hash(new), user["id"]))
@@ -4545,7 +4672,7 @@ def settings_page():
             conn.close()
         if password_changed:
             # M2: changing the password kills all other sessions. (Done
-            # after commit, on a fresh connection — the settings
+            # after commit, on a fresh connection. The settings
             # connection above still holds a write lock here.)
             _bump_session_version(user["id"])
             session["sv"] = user["session_version"] + 1
@@ -4565,7 +4692,7 @@ def export_data():
     # L7: full data export, at most 10/hour per user.
     if _user_rate_limited(user["id"], "data-export", 10, 3600):
         return jsonify({"ok": False,
-                        "error": "Too many exports — try again later."}), 429
+                        "error": "Too many exports. Try again later."}), 429
     conn = store.connect()
     try:
         data = {}
@@ -4589,11 +4716,10 @@ def delete_account():
         # deleted (there would be nobody left to administer the site).
         flash("Admin accounts cannot be deleted.")
         return redirect(url_for("settings_page"))
-    # M4 (2026-12-10): deleting an account needs the current password —
-    # a stolen session alone must not be able to wipe the account.
+    # M4 (2026-12-10): deleting an account needs the current password.     # a stolen session alone must not be able to wipe the account.
     password = request.form.get("password") or ""
     if not check_password_hash(user["password_hash"], password):
-        flash("Current password is incorrect — your account was not deleted.")
+        flash("Current password is incorrect. Your account was not deleted.")
         return redirect(url_for("settings_page"))
     conn = store.connect()
     try:
@@ -4623,7 +4749,7 @@ def about():
 def api_reference():
     if _user_rate_limited(current_user()["id"], "api-reference", 60, 60):
         return jsonify({"ok": False,
-                        "error": "Too many requests — try again later."}), 429
+                        "error": "Too many requests. Try again later."}), 429
     # "category" is the primary (first) tag, kept for backward
     # compatibility; "categories" is the full tag list.
     lines = [{"categories": list(tags), "category": tags[0], "line": t}
@@ -4661,8 +4787,7 @@ def admin_page():
             " ORDER BY id").fetchall()
         events = conn.execute(
             "SELECT * FROM login_events ORDER BY id DESC LIMIT 50").fetchall()
-        # H1 (2026-12-10): the code hash is NEVER selected here —
-        # the Admin page lists requests only (user, time, expiry, used).
+        # H1 (2026-12-10): the code hash is NEVER selected here.         # the Admin page lists requests only (user, time, expiry, used).
         # A live code is created by /admin/reset-code and shown once.
         resets = conn.execute(
             "SELECT pr.id, pr.user_id, pr.created_at, pr.expires_at,"
@@ -4677,13 +4802,13 @@ def admin_page():
             " ORDER BY a.id DESC LIMIT 20").fetchall()
         # Opt-in TOTP 2FA (admin only, off by default). A pending setup
         # secret lives in the session until the admin confirms it with
-        # a code — it is never written to the database unconfirmed.
+        # a code. It is never written to the database unconfirmed.
         totp_enabled = _totp_enabled(user)
         # L2 (2026-12-10): the pending secret lives server-side in
         # totp_pending_secrets, never in the session cookie. The session
         # holds only a flag. The secret is shown in full only on the
         # FIRST Admin page load after setup; later loads mask it (the
-        # confirm form still works — the secret is read from the DB).
+        # confirm form still works. The secret is read from the DB).
         totp_pending = bool(session.get("totp_pending"))
         totp_pending_secret = None
         totp_pending_shown = False
@@ -4702,7 +4827,7 @@ def admin_page():
                 totp_uri = pyotp.TOTP(
                     totp_pending_secret).provisioning_uri(
                     name=user["email"], issuer_name="RoadxSolution")
-        # M2: TOTP encryption status for the dashboard check — "ok" only
+        # M2: TOTP encryption status for the dashboard check. "ok" only
         # when a valid ROAD_TOTP_KEY is set; anything else means new
         # secrets fall back to plaintext (see SECURITY_FIXES_2026-12-10).
         totp_key_status, _totp_key_detail = _totp_key_status()
@@ -4712,7 +4837,7 @@ def admin_page():
                                    or r["plan"] == "Lifetime"
                                    else (_format_access_end(
                                        _access_expiry(dict(r)))
-                                       or "—")))
+                                       or "None")))
                                    for r in users],
                                events=[dict(r) for r in events],
                                resets=[dict(r) for r in resets],
@@ -4739,7 +4864,7 @@ def admin_set_password():
     except (TypeError, ValueError):
         uid_int = None
     if not uid_int or len(new) < MIN_PASSWORD_LEN or len(new) > 128:
-        flash("Select a user and a password of %d–128 characters." % MIN_PASSWORD_LEN)
+        flash("Select a user and a password of %d to 128 characters." % MIN_PASSWORD_LEN)
         return redirect(url_for("admin_page"))
     conn = store.connect()
     try:
@@ -4766,7 +4891,7 @@ def admin_set_plan():
     """Give a user Lifetime access or put them back on a Demo trial.
 
     The admin account itself always stays Lifetime. A plan change takes
-    effect on the user's next request — plans are read fresh from the
+    effect on the user's next request. Plans are read fresh from the
     database on every request, so no session invalidation is needed.
     The access clock moves with the plan: Demo restarts a fresh 7-day
     trial from now, Lifetime clears the expiry. (The Admin page popup
@@ -4812,11 +4937,11 @@ def admin_set_access():
 
     Choices: Demo (7-day trial), 1 month (30 days), 6 months
     (180 days), 1 year (365 days), Lifetime (never expires), or a
-    custom number of months (decimals allowed — 1.5 months is 45
+    custom number of months (decimals allowed. 1.5 months is 45
     days; a month is 30 days). The timer starts the moment the owner
     picks: access_expires_at is set to now + the chosen length, and
     the plan label moves with it. The admin account itself can never
-    be changed — it stays Lifetime. Users never see this control:
+    be changed. It stays Lifetime. Users never see this control:
     their Dashboard/Settings only show the read-only end date."""
     admin = current_user()
     uid = request.form.get("user_id")
@@ -4833,7 +4958,7 @@ def admin_set_access():
     if duration == "custom":
         try:
             months = float((request.form.get("custom_months") or "")
-                           .strip())
+                          .strip())
         except (TypeError, ValueError):
             months = None
         if months is None or months <= 0 or months > 120:
@@ -4870,7 +4995,7 @@ def admin_set_access():
         conn.close()
     _log_admin_action(admin["id"], uid_int,
                       "admin_set_access_%s" % duration)
-    flash("Access set to %s for %s — %s." % (label, name, ends_text))
+    flash("Access set to %s for %s. %s." % (label, name, ends_text))
     return redirect(url_for("admin_page"))
 
 
@@ -4878,7 +5003,7 @@ def admin_set_access():
 @admin_required
 def admin_block_user():
     """Owner block: end a user's access at once. Their data and plan
-    stay untouched — only access is disabled — so unblock restores
+    stay untouched. Only access is disabled. So unblock restores
     exactly what they had. All of their sessions die immediately
     (session_version bump, same mechanism as a password change)."""
     admin = current_user()
@@ -4918,7 +5043,7 @@ def admin_block_user():
 @app.route("/admin/unblock-user", methods=["POST"])
 @admin_required
 def admin_unblock_user():
-    """Restore a blocked user's access fully — their plan and data
+    """Restore a blocked user's access fully. Their plan and data
     were never touched, so they come back exactly as they were. Their
     old sessions stay dead (the block's version bump is not undone),
     so they sign in fresh."""
@@ -4958,15 +5083,15 @@ def admin_unblock_user():
 @app.route("/admin/create-user", methods=["POST"])
 @admin_required
 def admin_create_user():
-    """Create a demo account for one person — same rules as signup.
+    """Create a demo account for one person. Same rules as signup.
 
     The account is always plan 'Demo' (a 7-day full trial) and never an
     admin. If the admin leaves the password blank, a random 16-character
     password is generated so demo accounts never share one known
-    password — it is shown to the admin ONCE in the flash message below
+    password. It is shown to the admin ONCE in the flash message below
     (only its hash is stored), so the admin can share it with the
     person right away. A typed password still works, with the same
-    8–128 character rule as everywhere else."""
+    8 to 128 character rule as everywhere else."""
     admin = current_user()
     email = (request.form.get("email") or "").strip().lower()[:254]
     username = (request.form.get("username") or "").strip().lower()[:50]
@@ -4977,7 +5102,7 @@ def admin_create_user():
         generated = True
     if not email or not username or \
             len(password) < MIN_PASSWORD_LEN or len(password) > 128:
-        flash("Email, username and a password of %d–128 characters are"
+        flash("Email, username and a password of %d to 128 characters are"
               " required." % MIN_PASSWORD_LEN)
         return redirect(url_for("admin_page"))
     conn = store.connect()
@@ -4986,7 +5111,7 @@ def admin_create_user():
                         (email, username)).fetchone():
             flash("An account with this email or username already exists.")
             return redirect(url_for("admin_page"))
-        # Audit fix 4: same double-submit race as signup — catch the
+        # Audit fix 4: same double-submit race as signup. Catch the
         # UNIQUE violation instead of 500'ing.
         try:
             cur = conn.execute(
@@ -5004,13 +5129,13 @@ def admin_create_user():
         conn.close()
     _log_admin_action(admin["id"], new_id, "admin_create_demo_user")
     if generated:
-        # Shown once, on this redirect only — the password is never
+        # Shown once, on this redirect only. The password is never
         # stored or displayed again. The admin shares it with the
         # person now; afterwards only a reset can give them access.
-        flash("Demo account created for %s — password: %s (shown once —"
+        flash("Demo account created for %s. Password: %s (shown once"
               " share it with them now)." % (username, password))
     else:
-        flash("Demo account created for %s — share the login with them."
+        flash("Demo account created for %s. Share the login with them."
               % username)
     return redirect(url_for("admin_page"))
 
@@ -5020,7 +5145,7 @@ def admin_create_user():
 def admin_reset_code():
     """H1 (2026-12-10): generate a fresh one-time reset code for a
     pending request and show it to the admin ONCE, in a flash message
-    on the redirect. Only the HASH is stored — the code is never
+    on the redirect. Only the HASH is stored. The code is never
     written to the database, never rendered on the Admin page, and
     never shown again. The admin relays it to the user, who enters it
     on the Reset Password page within 15 minutes. Generating a new
@@ -5042,7 +5167,7 @@ def admin_reset_code():
             flash("That reset request is already used.")
             return redirect(url_for("admin_page"))
         if row["expires_at"] < now_str():
-            flash("That reset request has expired — ask the user to request"
+            flash("That reset request has expired. Ask the user to request"
                   " a new one from the Forgot Password page.")
             return redirect(url_for("admin_page"))
         user_id = row["user_id"]
@@ -5060,16 +5185,16 @@ def admin_reset_code():
     finally:
         conn.close()
     _log_admin_action(admin["id"], user_id, "admin_reset_code_generated")
-    # Shown once, on this redirect only — the code is never stored or
+    # Shown once, on this redirect only. The code is never stored or
     # displayed again (same pattern as the admin-generated demo password).
-    flash("One-time reset code for %s: %s (shown once — share it with"
+    flash("One-time reset code for %s: %s (shown once. Share it with"
           " them now; it expires in 15 minutes)."
           % (username, code))
     return redirect(url_for("admin_page"))
 
 
 # ---------------------------------------------------------------- 2FA (TOTP)
-# OPT-IN admin 2FA — Zack's choice (2026-11-21): the admin may turn it
+# OPT-IN admin 2FA. Zack's choice (2026-11-21): the admin may turn it
 # on, and it is NEVER enforced. There is deliberately no code path that
 # requires a TOTP code when no secret is stored, and none should be
 # added without Zack's explicit go-ahead: enforcing it by default could
@@ -5085,7 +5210,7 @@ def admin_2fa_setup():
     """Start 2FA setup: generate a TOTP secret and hold it in the
     session (NOT in the database) until the admin confirms it with a
     code from their authenticator app. The secret + otpauth:// URL are
-    shown on the Admin page — the admin types the secret into their
+    shown on the Admin page. The admin types the secret into their
     authenticator app by hand (no QR image is generated)."""
     admin = current_user()
     if not admin["is_admin"]:
@@ -5108,7 +5233,7 @@ def admin_2fa_setup():
 @admin_required
 def admin_2fa_confirm():
     """Confirm 2FA setup with a current 6-digit code. Only then is the
-    secret stored on the admin's account — an unconfirmed secret never
+    secret stored on the admin's account. An unconfirmed secret never
     reaches the database, so a half-finished setup cannot lock anyone
     out."""
     admin = current_user()
@@ -5122,7 +5247,7 @@ def admin_2fa_confirm():
         return redirect(url_for("admin_page"))
     code = request.form.get("totp_code") or ""
     if not _totp_verify(pending, code):
-        flash("That code did not match — check your authenticator app"
+        flash("That code did not match. Check your authenticator app"
               " and try again.")
         return redirect(url_for("admin_page"))
     conn = store.connect()
@@ -5137,7 +5262,7 @@ def admin_2fa_confirm():
     _totp_pending_clear(admin["id"])
     session.pop("totp_pending", None)
     _log_admin_action(admin["id"], admin["id"], "admin_2fa_enabled")
-    flash("Two-factor authentication enabled — your next sign-in will"
+    flash("Two-factor authentication enabled. Your next sign-in will"
           " ask for a code from your authenticator app.")
     return redirect(url_for("admin_page"))
 
@@ -5145,7 +5270,7 @@ def admin_2fa_confirm():
 @app.route("/admin/2fa/cancel", methods=["POST"])
 @admin_required
 def admin_2fa_cancel():
-    """Drop an unconfirmed 2FA setup — delete the server-side
+    """Drop an unconfirmed 2FA setup. Delete the server-side
     pending row, so the secret is gone, not just hidden."""
     _totp_pending_clear(current_user()["id"])
     session.pop("totp_pending", None)
@@ -5156,7 +5281,7 @@ def admin_2fa_cancel():
 @admin_required
 def admin_2fa_disable():
     """Turn 2FA off. Requires the admin's own password as confirmation
-    — a stolen session alone must not be able to strip the second
+  . A stolen session alone must not be able to strip the second
     factor. Existing sessions keep working (2FA gates sign-in, not
     active sessions), so no session bump is needed here."""
     admin = current_user()
@@ -5165,7 +5290,7 @@ def admin_2fa_disable():
         return redirect(url_for("admin_page"))
     password = request.form.get("password") or ""
     if not check_password_hash(admin["password_hash"], password):
-        flash("Password is incorrect — 2FA was not disabled.")
+        flash("Password is incorrect. 2FA was not disabled.")
         return redirect(url_for("admin_page"))
     conn = store.connect()
     try:
@@ -5187,7 +5312,7 @@ def health():
 
 
 if __name__ == "__main__":
-    # L6: never start with the debugger on — it is remote code execution.
+    # L6: never start with the debugger on. It is remote code execution.
     if os.environ.get("FLASK_DEBUG") or \
             os.environ.get("FLASK_ENV") == "development":
         raise SystemExit(

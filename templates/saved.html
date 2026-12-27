@@ -2,7 +2,7 @@
 {% block title %}Saved MCs{% endblock %}
 {% block content %}
 <div class="hero"><h1>Saved MCs</h1>
-<p>Your shortlist — carriers you starred. Tap a name, MC or phone number to copy it, then call.</p>
+<p>Your shortlist. Carriers you starred. Tap a name, MC or phone number to copy it, then call.</p>
 <p class="next">To save a carrier: open Qualified Carriers and tap the ★ star.</p>
 {% if rows %}<p><a class="btn secondary" href="{{ url_for('saved', export='csv') }}">Export CSV ({{ rows|length }} carriers)</a></p>{% endif %}</div>
 <div class="card"><div class="table-wrap"><table>
@@ -12,7 +12,7 @@
     <tr>
       <td><b><button class="phone-copy ok-green" data-copy="{{ r.mc_number }}" title="Tap to copy">MC-{{ r.mc_number }}</button></b></td>
       <td><b><button class="phone-copy" data-copy="{{ r.legal_name }}" title="Tap to copy">{{ r.legal_name }}</button></b><br><span class="muted">{{ r.city }}, {{ r.state }}</span></td>
-      <td>{% if r.phone %}<button class="phone-copy" data-phone="{{ r.phone }}" title="Tap to copy">{{ r.phone }}</button>{% else %}—{% endif %}</td><td>{{ r.power_units }}</td>
+      <td>{% if r.phone %}<button class="phone-copy" data-phone="{{ r.phone }}" title="Tap to copy">{{ r.phone }}</button>{% else %}{% endif %}</td><td>{{ r.power_units }}</td>
       <td>{% for c in r.cargo_carried %}<span class="chip">{{ c }}</span>{% endfor %}</td>
       <td><span class="calldot {{ r.call_status }}"></span>Calls: {{ r.calls }}</td>
       <td><a class="btn secondary" href="{{ url_for('carrier_search', q=r.mc_number, type='mc') }}">View</a>
@@ -31,5 +31,5 @@
 </div>
 {% endif %}
 </div>
-<script src="{{ url_for('static', filename='saved.js', v='20261227') }}"></script>
+<script src="{{ url_for('static', filename='saved.js', v='20261228') }}"></script>
 {% endblock %}

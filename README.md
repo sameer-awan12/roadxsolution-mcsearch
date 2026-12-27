@@ -6,45 +6,45 @@ exploration. It scans FMCSA MC-number ranges **live against SAFER**
 (safer.fmcsa.dot.gov), keeps authorised carriers whose cargo matches the
 selected types, and gives call lists, notes and pickup-line scripts.
 
-Branded **RoadxSolution-mcsearch** everywhere — not "Truck Services Solutions"
+Branded **RoadxSolution-mcsearch** everywhere. Not "Truck Services Solutions"
 (the source app's name).
 
 ## Features
 
-- **Sign Up / Log In** — email + username + password (hashed with Werkzeug,
+- **Sign Up / Log In**. Email + username + password (hashed with Werkzeug,
   never stored plain; minimum 8 characters). Signup is open, but it never
   creates an admin: the admin account is seeded from the
   `ROAD_ADMIN_EMAIL` / `ROAD_ADMIN_PASSWORD` environment variables at
   startup (see "Security" below). Sessions via Flask session cookie
   (HttpOnly, Secure, SameSite=Lax); changing a password signs out every
   other session, and logging out signs out every device.
-- **Forgot password** — user requests a reset; the admin sees the one-time
+- **Forgot password**. User requests a reset; the admin sees the one-time
   code in **Admin → Password Reset Requests** and relays it; the user sets a
   new password with it. The admin can also set any user's password directly.
-- **Admin page** (admin only) — all signed-up users (signup date, last
+- **Admin page** (admin only). All signed-up users (signup date, last
   login, login count), login-activity feed, password reset requests.
-- **Dashboard** — MC-range scan (Start/End MC), Start/Stop, live progress
+- **Dashboard**. MC-range scan (Start/End MC), Start/Stop, live progress
   (checked, qualified, errors, elapsed, time left, speed, status), live log
   (latest 25), Download CSV, cargo-type guide, pickup-line card. The scan
   runs as a server-side background thread, so it keeps going across page
   loads.
-- **Live SAFER checks** — each MC's Company Snapshot is fetched live and
+- **Live SAFER checks**. Each MC's Company Snapshot is fetched live and
   parsed (legal name, DBA, entity type, authority status, cargo carried,
   address, city, state, phone, power units). Classified as:
-  `Qualified` / `Not Found` / `Skip — Not authorized` /
-  `Skip — Record inactive` / `Skip — Cargo mismatch` / `Error`.
+  `Qualified` / `Not Found` / `Skipped: Not authorized` /
+  `Skipped: Record inactive` / `Skipped: Cargo mismatch` / `Error`.
   Polite to SAFER: sequential fetches with a short delay, 20 s timeouts,
   backoff on HTTP 429/503/5xx.
-- **Qualified Carriers** — search, state filter, cargo filter, **commodity
+- **Qualified Carriers**. Search, state filter, cargo filter, **commodity
   filter**, sort, CSV export, star/save, call-status tracking
   (Call / Call Back / Do Not Call).
-- **Commodity filter** — select a commodity (e.g. **Electronics**) and see
+- **Commodity filter**. Select a commodity (e.g. **Electronics**) and see
   the MCs of carriers whose trucks haul it, using the equipment→commodity
   mapping in `commodity.py` matched against each carrier's SAFER cargo.
-- **Motus Search / Motus Register** — paste USDOT numbers; each is checked
+- **Motus Search / Motus Register**. Paste USDOT numbers; each is checked
   live against SAFER with the same rules. (There is no public FMCSA
   AuthHist / Daily Register feed, so pasted USDOTs are the input.)
-- **Restarted Carriers** — carriers seen NOT AUTHORIZED in an earlier check
+- **Restarted Carriers**. Carriers seen NOT AUTHORIZED in an earlier check
   and AUTHORIZED in a later check, from this app's own check history.
 - **Saved MCs** (starred), **Notes** (MC, title, text, tags, priority,
   reminder date), **Pickup Lines** (category chips + copy), **Scan History**,
@@ -58,7 +58,7 @@ Branded **RoadxSolution-mcsearch** everywhere — not "Truck Services Solutions"
   those pages check USDOT numbers you paste (same live SAFER check).
 - Restarted Carriers is detected from this site's own check history.
 - Scan speed: checks run in parallel (10 workers by default) and rotate
-  through proxies, like the original — measured ~205 checks/min direct
+  through proxies, like the original. Measured ~205 checks/min direct
   locally (was ~1 check/sec sequential). The original's ~400/min uses
   proxies too; ours falls back to direct fetching when no proxy works.
 - Qualification rule here is transparent: AUTHORIZED for-hire carrier whose
@@ -70,25 +70,36 @@ Branded **RoadxSolution-mcsearch** everywhere — not "Truck Services Solutions"
 
 ```bash
 cd roadxsolution-mcsearch
-python3 -m venv .venv && source .venv/bin/activate
+python3 -m venv.venv && source.venv/bin/activate
 pip install -r requirements.txt
 python app.py
-# open http://127.0.0.1:5000 — Sign Up to create a normal account.
+# open http://127.0.0.1:5000. Sign Up to create a normal account.
 # To get an admin account locally, set ROAD_ADMIN_EMAIL and
 # ROAD_ADMIN_PASSWORD before starting (see "Security" below).
 ```
 
 Optional env vars: `PORT` (default 5000), `SECRET_KEY` (set a long random
-value in production — if unset, a random key is generated for that process
+value in production. If unset, a random key is generated for that process
 only and sessions will not survive a restart), `ROAD_DB_PATH` (SQLite file
 location), `ROAD_ADMIN_EMAIL` / `ROAD_ADMIN_PASSWORD` (seed the admin
 account), `SESSION_COOKIE_SECURE` (`1` by default; set to `0` only for
-plain-HTTP local testing), `ROAD_SOCRATA_APP_TOKEN` (free Socrata token —
-raises the owner-name lookup limit).
+plain-HTTP local testing), `ROAD_SOCRATA_APP_TOKEN` (free Socrata token. Raises the owner-name lookup limit).
 
-Scan speed: checks run in a sliding window (default 10 workers —
-`ROAD_SCAN_WORKERS` to tune; a finished check is replaced immediately)
-over pooled connections. SAFER rate-limits/blocks a single egress IP
+Scan speed: a Census pre-filter runs first. Batches of 250 MCs are
+looked up in the FMCSA Company Census File (Socrata `az4n-8mr2`) in
+one query, MCs census proves cannot qualify (inactive record/authority,
+cargo or fleet mismatch) are skipped without a SAFER call, and only
+candidates are SAFER-verified (Qualified always needs SAFER). Any
+census failure/429 falls back to pure SAFER and backs census off for
+`ROAD_CENSUS_COOLDOWN` seconds (default 600). Tune with
+`ROAD_CENSUS_BATCH` (default 250) or disable with
+`ROAD_CENSUS_PREFILTER=0`. Set `ROAD_SOCRATA_APP_TOKEN` (free app token
+from data.transportation.gov). Anonymous Socrata throttles hard.
+Repeat scans reuse found SAFER records for `ROAD_SCAN_CACHE_TTL`
+seconds (default 600; `0` = always live).
+Checks then run in a sliding window (workers adapt to the number of
+egress IPs, 10-20; `ROAD_SCAN_WORKERS` overrides; a finished check is
+replaced immediately) over pooled connections. SAFER rate-limits/blocks a single egress IP
 after a burst (~500 fast checks), so egress order matters: scans try
 proxies (`ROAD_PROXIES`, comma-separated `http://host:port`, your own
 or a paid service; `ROAD_NO_PROXY=1` disables) -> direct -> relays.
@@ -113,17 +124,16 @@ ROAD_SAFER_RELAY_URLS=https://relay1.example.workers.dev,https://relay2.example.
 
 Relays are tried round-robin so load does not pile onto one IP, and a
 relay SAFER blocks is cooled down while the others keep working.
-IMPORTANT: each relay must run on a different service/account —
-several relays on the same account/egress still share one IP and get
+IMPORTANT: each relay must run on a different service/account. Several relays on the same account/egress still share one IP and get
 blocked together. Proxies (`ROAD_PROXIES`) also add IPs but are paid.
 
 Relay secret (stops anyone who learns a relay URL from burning its
 free quota), in this order so no step breaks the site: (a) deploy the
 new app code and Worker file with no secret anywhere; (b) set
 `ROAD_RELAY_SECRET` (long random value) in the Render dashboard and
-redeploy — the app sends it as `X-Roadx-Relay-Secret`, Workers without
+redeploy. The app sends it as `X-Roadx-Relay-Secret`, Workers without
 a secret ignore it; (c) set the same value as a `ROAD_RELAY_SECRET`
-secret on every relay Worker — from then on missing/wrong headers
+secret on every relay Worker. From then on missing/wrong headers
 get 403. See the header comment in `cloudflare-worker.js`.
 
 ## Deploy on Render (free tier)
@@ -131,23 +141,22 @@ get 403. See the header comment in `cloudflare-worker.js`.
 1. Push this folder to a GitHub repo.
 2. In Render: **New → Web Service → Build and deploy from a Git repo**,
    pick the repo. Render detects `render.yaml` (service name
-   `roadxsolution-mcsearch`, free plan) — or set it manually:
+   `roadxsolution-mcsearch`, free plan). Or set it manually:
    - Build command: `pip install -r requirements.txt`
    - Start command: `gunicorn app:app --workers 2 --threads 4 --timeout 120`
    - `SECRET_KEY` is generated by Render (`generateValue: true`).
    - `ROAD_ADMIN_EMAIL` is set in `render.yaml`; set `ROAD_ADMIN_PASSWORD`
-     in the Render dashboard (Environment → Add Environment Variable) —
-     never commit the password anywhere.
+     in the Render dashboard (Environment → Add Environment Variable).      never commit the password anywhere.
 3. Deploy. The free URL will be
    **https://roadxsolution-mcsearch.onrender.com** (or
-   `roadxsolutions-mcsearch.onrender.com` if that name is taken — rename in
+   `roadxsolutions-mcsearch.onrender.com` if that name is taken. Rename in
    `render.yaml`).
 4. Open the URL and log in with the seeded admin account
    (`ROAD_ADMIN_EMAIL` / `ROAD_ADMIN_PASSWORD`). Regular users sign up
-   normally — signup never creates an admin. A paid custom domain can be
+   normally. Signup never creates an admin. A paid custom domain can be
    attached later in Render → Settings → Custom Domain.
 
-> **Free-tier note:** Render's free filesystem is ephemeral — the SQLite
+> **Free-tier note:** Render's free filesystem is ephemeral. The SQLite
 > database (`data/roadx.db`) resets when the service restarts or
 > redeploys, so users, scans and notes do not survive a restart. For
 > durable storage, attach a Render persistent disk and set `ROAD_DB_PATH`
@@ -156,13 +165,13 @@ get 403. See the header comment in `cloudflare-worker.js`.
 
 ## Security
 
-Fixed 2026-11-21 (audit: `SECURITY_AUDIT.md`, 21 findings — all 21
+Fixed 2026-11-21 (audit: `SECURITY_AUDIT.md`, 21 findings. All 21
 addressed; re-audit after any big change):
 
 - **Admin takeover (C1):** the admin account is seeded from
   `ROAD_ADMIN_EMAIL` / `ROAD_ADMIN_PASSWORD` at startup when the database
   has no admin; it is never overwritten, and signup never creates an
-  admin — so a SQLite wipe on restart cannot hand the admin to a stranger.
+  admin. So a SQLite wipe on restart cannot hand the admin to a stranger.
 - **Secret key (H4):** no hardcoded fallback. If `SECRET_KEY` is unset a
   random key is generated for that process only (with a loud warning).
 - **Rate limits (H1/H2/H3/H5):** login 5/min + 20/hour per IP; reset-code
@@ -198,15 +207,15 @@ addressed; re-audit after any big change):
   choice; every admin password change and reset-code use is written to an
   audit log shown on the Admin page.
 
-Accepted risks (documented, not fixed — they are inherent to the design):
+Accepted risks (documented, not fixed. They are inherent to the design):
 
 - **Reset codes are stored in plaintext** (L3) because the admin must be
   able to read and relay the code. They are single-use, expire in 1 hour,
   and are invalidated after 5 failed guesses. The database is never in
   the repo and is only reachable by the server.
-- **Rate limits are in process memory** — with 2 gunicorn workers an
+- **Rate limits are in process memory**. With 2 gunicorn workers an
   attacker gets twice the allowance, and limits reset on restart.
-- **Free-tier SQLite is ephemeral** — after a restart the admin is
+- **Free-tier SQLite is ephemeral**. After a restart the admin is
   re-seeded from the env vars, but users, scans and notes are gone
   unless a persistent disk / hosted database is attached.
 

@@ -2,7 +2,7 @@
 {% block title %}Restarted Carriers{% endblock %}
 {% block content %}
 <div class="hero"><h1>Restarted Carriers</h1>
-<p>Carriers that were NOT AUTHORIZED before and are AUTHORIZED now — they came back and can run again.</p>
+<p>Carriers that were NOT AUTHORIZED before and are AUTHORIZED now. They came back and can run again.</p>
 <p class="next">Tap a name, MC or phone number to copy it, then call.</p>
 {% if rows %}<p><a class="btn secondary" href="{{ url_for('restarted', export='csv') }}">Export CSV ({{ rows|length }} carriers)</a></p>{% endif %}
 <p class="muted">Detected from this site's own check history. (The original pulls FMCSA AuthHist via Motus; there is no public AuthHist feed, so this copy tracks restarts from its own scans.)</p></div>
@@ -12,9 +12,9 @@
   {% for r in rows %}
     <tr>
       <td><b><button class="phone-copy ok-green" data-copy="{{ r.mc_number }}" title="Tap to copy">MC-{{ r.mc_number }}</button></b></td>
-      <td>{% if r.carrier %}<b><button class="phone-copy" data-copy="{{ r.carrier.legal_name }}" title="Tap to copy">{{ r.carrier.legal_name }}</button></b>{% else %}<span class="muted">—</span>{% endif %}</td>
+      <td>{% if r.carrier %}<b><button class="phone-copy" data-copy="{{ r.carrier.legal_name }}" title="Tap to copy">{{ r.carrier.legal_name }}</button></b>{% else %}<span class="muted">None</span>{% endif %}</td>
       <td>{{ r.carrier.state if r.carrier }}</td>
-      <td>{% if r.carrier and r.carrier.phone %}<button class="phone-copy" data-phone="{{ r.carrier.phone }}" title="Tap to copy">{{ r.carrier.phone }}</button>{% else %}—{% endif %}</td>
+      <td>{% if r.carrier and r.carrier.phone %}<button class="phone-copy" data-phone="{{ r.carrier.phone }}" title="Tap to copy">{{ r.carrier.phone }}</button>{% else %}{% endif %}</td>
       <td>{{ r.carrier.power_units if r.carrier }}</td>
       <td>{% if r.carrier %}{% for c in r.carrier.cargo_carried %}<span class="chip">{{ c }}</span>{% endfor %}{% endif %}</td>
       <td>{% for h in r.history %}<div class="muted">{{ h }}</div>{% endfor %}</td>

@@ -7,21 +7,21 @@
 <meta name="description" content="Search and verify US carriers by MC, USDOT, phone or company name. Check authority, cargo and expected truck type with live FMCSA data.">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="RoadxSolutions">
-<meta property="og:title" content="RoadxSolutions — MC Scanner &amp; Dispatch Tools">
+<meta property="og:title" content="RoadxSolutions. MC Scanner &amp; Dispatch Tools">
 <meta property="og:description" content="Search and verify US carriers by MC, USDOT, phone or company name. Check authority, cargo and expected truck type with live FMCSA data.">
 <meta property="og:url" content="{{ request.url }}">
 <meta property="og:image" content="{{ url_for('static', filename='roadx-logo.jpg', _external=True) }}">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="RoadxSolutions — MC Scanner &amp; Dispatch Tools">
+<meta name="twitter:title" content="RoadxSolutions. MC Scanner &amp; Dispatch Tools">
 <meta name="twitter:description" content="Search and verify US carriers by MC, USDOT, phone or company name. Check authority, cargo and expected truck type with live FMCSA data.">
 <meta name="twitter:image" content="{{ url_for('static', filename='roadx-logo.jpg', _external=True) }}">
 <link rel="icon" type="image/jpeg" href="{{ url_for('static', filename='roadx-logo.jpg') }}">
-<title>RoadxSolutions — {% block title %}Dashboard{% endblock %}</title>
+<title>RoadxSolutions | {% block title %}Dashboard{% endblock %}</title>
 {# Theme pre-paint: theme.js runs synchronously in <head> (no defer/async)
    so it still blocks parsing and sets data-theme before first paint.
    It reads the saved theme from data-saved-theme on <html> above. #}
-<script src="{{ url_for('static', filename='theme.js', v='20261227') }}"></script>
-<link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='20261227') }}">
+<script src="{{ url_for('static', filename='theme.js', v='20261228') }}"></script>
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='20261228') }}">
 </head>
 <body>
 {% if user %}
@@ -84,7 +84,7 @@
   {% include "_footer.html" %}
 </div>
 {% else %}
-  {# Public header — every logged-out page (login, public carrier search,
+  {# Public header. Every logged-out page (login, public carrier search,
      forgot/reset) gets the same slim sticky header: logo home, Carrier
      Search, Log In / Sign Up, dark-mode toggle. Previously the public
      search page had no header at all, only a floating toggle. #}
@@ -109,6 +109,6 @@
 {% endif %}
 {# Shared site JS: theme toggle, tap-to-copy, confirm forms, reload links.
    Loaded as an external file so the CSP needs no 'unsafe-inline'. #}
-<script src="{{ url_for('static', filename='app.js', v='20261227') }}"></script>
+<script src="{{ url_for('static', filename='app.js', v='20261228') }}"></script>
 </body>
 </html>
